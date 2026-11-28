@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SKYFLIP ISLE — a two-sided voxel sandbox</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23070c18'/%3E%3Cpath d='M16 4 L28 16 L16 28 L4 16 Z' fill='%237ef0ff'/%3E%3Cpath d='M16 4 L28 16 L16 16 Z' fill='%23eafcff'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --ink: #eaf7ff;
+    --muted: #9db4c9;
+    --cyan: #7ef0ff;
+    --amber: #ffc86b;
+    --violet: #b79bff;
+    --panel: rgba(8, 15, 30, 0.62);
+    --stroke: rgba(126, 240, 255, 0.22);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: #070c18; color: var(--ink);
+    font-family: "Segoe UI", Inter, system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none; -webkit-user-select: none;
+  }
+  canvas#game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+  .panel {
+    background: linear-gradient(180deg, rgba(12, 22, 42, 0.78), rgba(7, 13, 26, 0.55));
+    border: 1px solid var(--stroke);
+    border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    backdrop-filter: blur(9px);
+    -webkit-backdrop-filter: blur(9px);
+  }
+
+  #hud {
+    position: fixed; inset: 0; pointer-events: none;
+    opacity: 0; transition: opacity 220ms ease;
+  }
+  body.playing #hud { opacity: 1; }
+
+  #topbar {
+    position: absolute; top: 14px; left: 14px; right: 14px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  }
+  #brand { padding: 10px 14px 11px; min-width: 210px; }
+  #brand .kicker {
+    font-size: 9px; letter-spacing: 0.34em; text-transform: uppercase;
+    color: var(--cyan); opacity: 0.85; margin-bottom: 3px;
+  }
+  #brand h1 {
+    margin: 0; font-size: 19px; font-weight: 800; letter-spacing: 0.06em;
+    background: linear-gradient(92deg, #eaf7ff 10%, var(--amber) 55%, var(--cyan) 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  #brand .sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; letter-spacing: 0.03em; }
+  #timerline { margin-top: 6px; font: 600 11px/1.1 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted); }
+
+  #shardcard { padding: 9px 14px 10px; min-width: 250px; }
+  .cardlabel {
+    font-size: 9px; letter-spacing: 0.26em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  }
+  #shard-row { display: flex; align-items: center; gap: 10px; }
+  #shard-pips { display: flex; gap: 4px; }
+  .pip {
+    width: 15px; height: 15px; transform: rotate(45deg);
+    border: 1.5px solid rgba(126, 240, 255, 0.32); border-radius: 3px;
+    background: rgba(126, 240, 255, 0.05); transition: all 180ms ease;
+  }
+  .pip.on {
+    background: linear-gradient(135deg, #bffaff, #49c9ff);
+    border-color: #d8fdff;
+    box-shadow: 0 0 9px rgba(126, 240, 255, 0.85);
+  }
+  #shard-num { font: 700 15px/1 ui-monospace, Menlo, monospace; color: #dff9ff; }
+  #gravity-pill {
+    font: 700 9px/1 ui-monospace, Menlo, monospace; letter-spacing: 0.14em;
+    padding: 5px 7px; border-radius: 999px; border: 1px solid rgba(255, 200, 107, 0.35);
+    color: var(--amber); background: rgba(255, 200, 107, 0.08);
+  }
+  #gravity-pill.flipped {
+    color: #9ef6ff; border-color: rgba(126, 240, 255, 0.5); background: rgba(126, 240, 255, 0.12);
+  }
+
+  #crumblecard { padding: 9px 14px 10px; min-width: 220px; }
+  #crumble-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  #crumble-time { font: 700 17px/1 ui-monospace, Menlo, monospace; color: var(--amber); letter-spacing: 0.04em; }
+  #crumble-time.urgent { color: #ff8b6b; animation: pulse 0.9s infinite; }
+  #crumble-sub { font-size: 9.5px; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+  #crumble-track {
+    margin-top: 8px; height: 5px; border-radius: 99px; overflow: hidden;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  #crumble-bar {
+    height: 100%; width: 100%; border-radius: 99px;
+    background: linear-gradient(90deg, #ffb35c, #ff7e5c);
+    transition: width 120ms linear;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+  #palette { padding: 8px 10px 9px; }
+  #slots { display: flex; gap: 7px; }
+  .slot {
+    position: relative; width: 58px; padding: 5px 4px 4px; border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.1); background: rgba(255, 255, 255, 0.035);
+    text-align: center; transition: all 140ms ease;
+  }
+  .slot.sel {
+    border-color: rgba(126, 240, 255, 0.75); background: rgba(126, 240, 255, 0.13);
+    box-shadow: 0 0 14px rgba(126, 240, 255, 0.25);
+  }
+  .slot img { width: 30px; height: 30px; image-rendering: pixelated; display: block; margin: 0 auto 2px; filter: drop-shadow(0 2px 2px rgba(0,0,0,0.4)); }
+  .slot .nm { font-size: 8.5px; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }
+  .slot .ct { position: absolute; right: 3px; top: 3px; font: 700 9px/1 ui-monospace, Menlo, monospace; color: #dff9ff; }
+  .slot .key { position: absolute; left: 4px; top: 2px; font: 700 9px/1 ui-monospace, Menlo, monospace; color: rgba(234, 247, 255, 0.55); }
+
+  #help {
+    position: absolute; left: 14px; bottom: 14px; padding: 9px 13px 10px;
+    font-size: 10.5px; line-height: 1.65; color: var(--muted); max-width: 330px;
+  }
+  #help b { color: var(--ink); font-weight: 600; }
+  #help .hi { color: var(--cyan); }
+  #help .fkey {
+    display: inline-block; padding: 0 5px; border-radius: 4px; border: 1px solid rgba(255, 200, 107, 0.5);
+    color: var(--amber); font: 700 10px/1.5 ui-monospace, Menlo, monospace;
+  }
+
+  #crosshair {
+    position: absolute; left: 50%; top: 50%; width: 22px; height: 22px;
+    transform: translate(-50%, -50%); opacity: 0.9;
+  }
+  #crosshair::before, #crosshair::after {
+    content: ""; position: absolute; background: rgba(230, 250, 255, 0.9);
+    box-shadow: 0 0 5px rgba(126, 240, 255, 0.9);
+  }
+  #crosshair::before { left: 50%; top: 0; width: 1.5px; height: 100%; transform: translateX(-50%); }
+  #crosshair::after { top: 50%; left: 0; height: 1.5px; width: 100%; transform: translateY(-50%); }
+  #crosshair .dot {
+    position: absolute; left: 50%; top: 50%; width: 3px; height: 3px; border-radius: 50%;
+    background: #eafcff; transform: translate(-50%, -50%);
+  }
+
+  #toast {
+    position: absolute; left: 50%; bottom: 96px; transform: translate(-50%, 12px);
+    padding: 9px 18px; border-radius: 999px; opacity: 0;
+    background: rgba(8, 16, 32, 0.82); border: 1px solid rgba(126, 240, 255, 0.3);
+    font-size: 12.5px; letter-spacing: 0.05em; color: #dff9ff;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.4); transition: all 300ms ease;
+    white-space: nowrap;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  #flash {
+    position: fixed; inset: 0; pointer-events: none; opacity: 0;
+    background: radial-gradient(circle at 50% 50%, rgba(150, 250, 255, 0.85), rgba(90, 160, 255, 0.18) 55%, transparent 78%);
+    transition: opacity 420ms ease;
+  }
+  #flash.on { opacity: 0.85; transition: opacity 40ms ease; }
+
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    box-shadow: inset 0 0 170px rgba(2, 5, 14, 0.75);
+  }
+
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 24px; z-index: 20;
+    background: radial-gradient(ellipse at 50% 45%, rgba(10, 22, 44, 0.5), rgba(3, 6, 14, 0.86));
+    backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px);
+    opacity: 0; pointer-events: none; transition: opacity 240ms ease;
+  }
+  #overlay.show { opacity: 1; pointer-events: auto; }
+  #overlay-card {
+    width: min(680px, 100%); padding: 30px 34px 28px; text-align: center;
+    background: linear-gradient(180deg, rgba(12, 23, 45, 0.92), rgba(6, 11, 23, 0.88));
+    border: 1px solid rgba(126, 240, 255, 0.26); border-radius: 18px;
+    box-shadow: 0 26px 80px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  }
+  #overlay-card .kicker {
+    font-size: 10px; letter-spacing: 0.42em; text-transform: uppercase; color: var(--cyan);
+    opacity: 0.9; margin-bottom: 10px;
+  }
+  #overlay-card h2 {
+    margin: 0 0 8px; font-size: clamp(30px, 5.4vw, 46px); line-height: 1.04;
+    font-weight: 800; letter-spacing: 0.03em;
+    background: linear-gradient(100deg, #f2fbff 6%, var(--amber) 52%, var(--cyan) 96%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  #overlay-card h2 .thin { font-weight: 300; }
+  #overlay-card .lede { margin: 10px auto 0; max-width: 470px; font-size: 13px; line-height: 1.6; color: #b8ccdd; }
+  #overlay-card .statrow { display: flex; justify-content: center; gap: 26px; margin: 18px 0 6px; }
+  #overlay-card .stat { min-width: 92px; }
+  #overlay-card .stat .v { font: 700 22px/1.1 ui-monospace, Menlo, monospace; color: #eafcff; }
+  #overlay-card .stat .k { font-size: 9px; letter-spacing: 0.24em; text-transform: uppercase; color: var(--muted); margin-top: 4px; }
+  .keygrid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+    gap: 7px 10px; margin: 18px 0 4px; text-align: left; font-size: 11.5px; color: #b6c9da;
+  }
+  .keygrid div { padding: 6px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.035); border: 1px solid rgba(255, 255, 255, 0.06); }
+  .keygrid kbd {
+    display: inline-block; min-width: 19px; padding: 2px 5px; margin-right: 6px; text-align: center;
+    border-radius: 5px; border: 1px solid rgba(126, 240, 255, 0.32); background: rgba(126, 240, 255, 0.08);
+    font: 700 10px/1.3 ui-monospace, Menlo, monospace; color: var(--cyan);
+  }
+  #overlay-card button {
+    pointer-events: auto; cursor: pointer; margin-top: 20px;
+    padding: 13px 34px; border: 0; border-radius: 11px;
+    font: 800 13px/1 "Segoe UI", system-ui, sans-serif; letter-spacing: 0.18em;
+    color: #06131f; background: linear-gradient(100deg, #9ff6ff, #ffd27d 90%);
+    box-shadow: 0 8px 28px rgba(126, 240, 255, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.6);
+    transition: transform 130ms ease, box-shadow 130ms ease;
+  }
+  #overlay-card button:hover { transform: translateY(-1px); box-shadow: 0 12px 34px rgba(126, 240, 255, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.7); }
+  #overlay-card button:active { transform: translateY(1px); }
+  #overlay-card .hint { margin: 13px 0 0; font-size: 10.5px; color: #7e93a8; letter-spacing: 0.04em; }
+  .win-tag { color: var(--amber); }
+  .fail-tag { color: #ff9a7a; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="SKYFLIP ISLE: a floating voxel island you can mine, build on and flip gravity under"></canvas>
+
+<div id="hud">
+  <div id="topbar">
+    <div id="brand" class="panel">
+      <div class="kicker">Two-sided voxel sandbox</div>
+      <h1>SKYFLIP ISLE</h1>
+      <div class="sub">Mine the crown. Walk the underside.</div>
+      <div id="timerline">00:00</div>
+    </div>
+
+    <div id="shardcard" class="panel">
+      <div class="cardlabel"><span>SKY SHARDS</span><span id="gravity-pill">TOPSIDE</span></div>
+      <div id="shard-row">
+        <div id="shard-pips"></div>
+        <div id="shard-num">0 / 8</div>
+      </div>
+    </div>
+
+    <div id="crumblecard" class="panel">
+      <div class="cardlabel"><span id="crumble-label">EDGE COLLAPSE</span></div>
+      <div id="crumble-row">
+        <span id="crumble-time">0:30</span>
+        <span id="crumble-sub">outer ring falls</span>
+      </div>
+      <div id="crumble-track"><div id="crumble-bar"></div></div>
+    </div>
+
+    <div id="palette" class="panel">
+      <div class="cardlabel"><span>BUILD KIT</span></div>
+      <div id="slots">
+        <div class="slot sel" id="slot0"><span class="key">1</span><span class="ct" id="count0">0</span><img id="icon0" alt=""><div class="nm">Turf</div></div>
+        <div class="slot" id="slot1"><span class="key">2</span><span class="ct" id="count1">0</span><img id="icon1" alt=""><div class="nm">Loam</div></div>
+        <div class="slot" id="slot2"><span class="key">3</span><span class="ct" id="count2">0</span><img id="icon2" alt=""><div class="nm">Stone</div></div>
+        <div class="slot" id="slot3"><span class="key">4</span><span class="ct" id="count3">0</span><img id="icon3" alt=""><div class="nm">Timber</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="crosshair"><span class="dot"></span></div>
+
+  <div id="help" class="panel">
+    <b>WASD</b> walk &nbsp;·&nbsp; <b>Mouse</b> look &nbsp;·&nbsp; <b>Space</b> jump<br>
+    <b>LMB</b> mine &nbsp;·&nbsp; <b>RMB</b> place &nbsp;·&nbsp; <b>1–4</b> pick block<br>
+    <span class="fkey">F</span> <span class="hi">flip gravity</span> — phase through the isle to walk its underside.<br>
+    Shards cling to the belly of the isle. Get 8, cross the sun-bridge.
+  </div>
+
+  <div id="toast"></div>
+</div>
+
+<div id="flash"></div>
+<div id="vignette"></div>
+
+<div id="overlay" class="show">
+  <div id="overlay-card"></div>
+</div>
+
+<script src="./vendor/three.min.js"></script>
+<script type="module" src="./main.js"></script>
+</body>
+</html>
