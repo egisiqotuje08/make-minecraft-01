@@ -1314,13 +1314,26 @@ function buildBridge() {
 
   const nearGold = Math.round(GOLD.z + 2);
   const startZ = edgeZ - 1;
-  for (let z = nearGold; z <= startZ; z++) {
+
+  // The rim is not level, so a fixed deck height would leave the bridge floating
+  // above the isle and unreachable. Start the deck flush with the isle surface at
+  // its near end and climb at most one block per step to the golden crown.
+  const laneX = Math.round(CX);
+  let edgeTop = BRIDGE_Y;
+  for (let z = startZ + 1; z <= startZ + 4; z++) {
+    const top = topSolidAt(laneX, z);
+    if (top >= 0) { edgeTop = top; break; }
+  }
+  let deckY = edgeTop;
+  for (let z = startZ; z >= nearGold; z--) {
+    const t = (startZ - z) / Math.max(1, startZ - nearGold);
+    deckY = Math.min(Math.round(lerp(edgeTop, GOLD.top, t)), deckY + 1);
     for (let dx = -1; dx <= 1; dx++) {
-      const x = Math.round(CX) + dx;
-      if (!inBounds(x, BRIDGE_Y, z)) continue;
-      if (getBlock(x, BRIDGE_Y, z) === AIR) {
-        setRaw(x, BRIDGE_Y, z, BRIDGE);
-        bridgeCells.push({ x, y: BRIDGE_Y, z });
+      const x = laneX + dx;
+      if (!inBounds(x, deckY, z)) continue;
+      if (getBlock(x, deckY, z) === AIR) {
+        setRaw(x, deckY, z, BRIDGE);
+        bridgeCells.push({ x, y: deckY, z });
         markDirty(x, z);
       }
     }
