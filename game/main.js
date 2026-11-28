@@ -1,1895 +1,1756 @@
-// SKYFLIP ISLE
-// A small 3D voxel sandbox on a floating isle. Mine, build, and press F to phase
-// through the rock so you can walk its underside, where the Sky Shards grow.
-// Every 30 s the outer ring of the isle breaks off and falls; collect 8 shards,
-// cross the sun-bridge that rises to the golden isle, and the run is won.
-//
-// Everything here is generated at load: block textures are painted on canvases,
-// every sound is a WebAudio oscillator, and the only file loaded is vendor/three.min.js.
+/* =========================================================================
+   SKYFLIP ISLE — a floating voxel sandbox
+   Single file, no build step, three.js r13x from ./vendor/three.min.js
+   ========================================================================= */
+(function () {
+  'use strict';
 
-'use strict';
+  // ---------------------------------------------------------------- config
+  const CS = 8;                 // chunk footprint (x & z)
+  const YMIN = -30;             // lowest block layer tracked per column
+  const LY = 64;                // layers tracked per column
+  const HALF = 24;              // island is 48 x 48 blocks
+  const GOLD_Z = -64;           // centre of the distant golden isle
+  const BRIDGE_Z0 = -22;        // bridge start (island rim)
+  const BRIDGE_Z1 = -50;        // bridge end (golden isle rim)
+  const COLLAPSE_MS = 30000;    // rim crumbles this often
+  const SHARD_TOTAL = 8;
 
-const THREE = window.THREE;
-if (!THREE) throw new Error('three.js did not load from ./vendor/three.min.js');
+  const canvasHost = document.getElementById('app');
+  const $ = (id) => document.getElementById(id);
 
-const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
-const lerp = (a, b, t) => a + (b - a) * t;
-const smooth = (t) => t * t * (3 - 2 * t);
+  // ------------------------------------------------------------- utilities
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
 
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return function () {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  // Deterministic hash noise, used for terrain + texture speckles.
+  function hash2(x, z, seed) {
+    let h = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263) ^ Math.imul(seed | 0, 2246822519);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function valueNoise(x, z, seed) {
+    const xi = Math.floor(x), zi = Math.floor(z);
+    const xf = x - xi, zf = z - zi;
+    const u = xf * xf * (3 - 2 * xf), v = zf * zf * (3 - 2 * zf);
+    const a = hash2(xi, zi, seed), b = hash2(xi + 1, zi, seed);
+    const c = hash2(xi, zi + 1, seed), d = hash2(xi + 1, zi + 1, seed);
+    return lerp(lerp(a, b, u), lerp(c, d, u), v);
+  }
+  function fbm(x, z, seed) {
+    return 0.58 * valueNoise(x * 0.13, z * 0.13, seed) +
+      0.28 * valueNoise(x * 0.31, z * 0.31, seed + 11) +
+      0.14 * valueNoise(x * 0.72, z * 0.72, seed + 37);
+  }
+
+  // =====================================================================
+  //  PROCEDURAL TEXTURE ATLAS (4 x 4 tiles of 32 px, all drawn in canvas)
+  // =====================================================================
+  const TILE_PX = 32;
+  const ATLAS_N = 4;
+  const T = {
+    GRASS_TOP: 0, GRASS_SIDE: 1, DIRT: 2, STONE: 3,
+    PLANKS_TOP: 4, PLANKS_SIDE: 5, GOLD: 6, GOLD_SIDE: 7,
+    DARKSTONE: 8, MOSS: 9, CLOUD: 10, GLOW: 11, LEAF: 12
   };
-}
 
-// ---------------------------------------------------------------- world constants
-const W = 96;      // world width  (x)
-const D = 96;      // world depth  (z)
-const H = 32;      // world height (y)
-const CHUNK = 16;
-const CHUNKS_X = W / CHUNK;
-const CHUNKS_Z = D / CHUNK;
-const CX = W / 2;          // isle centre
-const CZ = D / 2;
-const ISLE_R = 23;
-const ISLE_TOP = 14;
-const BRIDGE_Y = 14;
-const GOLD = { x: CX, z: CZ - 34, r: 5, top: 14 };
-const MAX_SHARDS = 8;
+  let atlasSource = null;
 
-const AIR = 0, GRASS = 1, DIRT = 2, STONE = 3, LOG = 4, LEAVES = 5, EMBER = 6,
-  FROST = 7, SHARD = 8, GOLDSTONE = 9, BRIDGE = 10, BEDROCK = 11;
-
-const SOLID = new Uint8Array(16);
-[GRASS, DIRT, STONE, LOG, LEAVES, EMBER, FROST, SHARD, GOLDSTONE, BRIDGE, BEDROCK].forEach((b) => { SOLID[b] = 1; });
-
-const DEFS = {
-  [GRASS]: { name: 'Turf', tiles: { top: 0, side: 1, bottom: 2 } },
-  [DIRT]: { name: 'Loam', tiles: { top: 2, side: 2, bottom: 2 } },
-  [STONE]: { name: 'Ridgestone', tiles: { top: 3, side: 3, bottom: 3 } },
-  [LOG]: { name: 'Timber', tiles: { top: 6, side: 5, bottom: 6 } },
-  [LEAVES]: { name: 'Tangleleaf', tiles: { top: 7, side: 7, bottom: 7 } },
-  [EMBER]: { name: 'Ember Ore', tiles: { top: 8, side: 8, bottom: 8 } },
-  [FROST]: { name: 'Frost Ore', tiles: { top: 9, side: 9, bottom: 9 } },
-  [SHARD]: { name: 'Sky Shard', tiles: { top: 10, side: 10, bottom: 10 }, glow: 1 },
-  [GOLDSTONE]: { name: 'Sunstone', tiles: { top: 11, side: 12, bottom: 12 }, glow: 1 },
-  [BRIDGE]: { name: 'Sun Bridge', tiles: { top: 13, side: 13, bottom: 13 }, glow: 1 },
-  [BEDROCK]: { name: 'Deepstone', tiles: { top: 14, side: 14, bottom: 14 } },
-};
-
-const PALETTE = [GRASS, DIRT, STONE, LOG];
-const START_KIT = { [GRASS]: 24, [DIRT]: 20, [STONE]: 16, [LOG]: 10 };
-
-// ---------------------------------------------------------------- seeded noise
-function hash2(x, z, seed) {
-  const h = Math.sin(x * 127.1 + z * 311.7 + seed * 53.7) * 43758.5453;
-  return h - Math.floor(h);
-}
-function valueNoise(x, z, seed) {
-  const xi = Math.floor(x), zi = Math.floor(z);
-  const xf = smooth(x - xi), zf = smooth(z - zi);
-  const a = hash2(xi, zi, seed), b = hash2(xi + 1, zi, seed);
-  const c = hash2(xi, zi + 1, seed), d = hash2(xi + 1, zi + 1, seed);
-  return lerp(lerp(a, b, xf), lerp(c, d, xf), zf);
-}
-
-// ---------------------------------------------------------------- procedural textures
-const TILE = 16, ATLAS_COLS = 4;
-const atlasTiles = [];
-
-function tileCanvas(kind) {
-  const c = document.createElement('canvas');
-  c.width = TILE; c.height = TILE;
-  const g = c.getContext('2d');
-  const rnd = mulberry32(913 + kind * 137);
-  const speck = (n, colors) => {
-    for (let i = 0; i < n; i++) {
-      g.fillStyle = colors[(rnd() * colors.length) | 0];
-      g.fillRect((rnd() * TILE) | 0, (rnd() * TILE) | 0, 1, 1);
-    }
-  };
-  const base = (color) => { g.fillStyle = color; g.fillRect(0, 0, TILE, TILE); };
-
-  switch (kind) {
-    case 0: { // turf top
-      base('#63b356');
-      speck(110, ['#57a34b', '#6fbf62', '#4e9644', '#7ac96b']);
-      for (let i = 0; i < 12; i++) {
-        g.fillStyle = rnd() < 0.5 ? '#3f8b3a' : '#8bdc7a';
-        g.fillRect((rnd() * 16) | 0, (rnd() * 16) | 0, 1, 2);
-      }
-      break;
-    }
-    case 1: { // turf side
-      base('#8a5a3c');
-      speck(90, ['#7a4c30', '#9c6a48', '#6d4229', '#a2734e']);
-      for (let x = 0; x < TILE; x++) {
-        const depth = 3 + (rnd() < 0.45 ? 1 : 0) + (rnd() < 0.2 ? 1 : 0);
-        g.fillStyle = '#63b356';
-        g.fillRect(x, 0, 1, depth);
-        g.fillStyle = '#4d9644';
-        g.fillRect(x, depth - 1, 1, 1);
-        if (rnd() < 0.3) { g.fillStyle = '#7ac96b'; g.fillRect(x, 0, 1, 1); }
-      }
-      break;
-    }
-    case 2: { // loam
-      base('#8a5a3c');
-      speck(120, ['#7a4c30', '#9c6a48', '#6d4229', '#a2734e', '#5f3a24']);
-      for (let i = 0; i < 7; i++) {
-        g.fillStyle = '#6b7a86';
-        g.fillRect((rnd() * 15) | 0, (rnd() * 15) | 0, 2, 1);
-      }
-      break;
-    }
-    case 3: { // ridgestone
-      base('#8d939e');
-      speck(110, ['#828892', '#99a0ab', '#787e88', '#a4abb6']);
-      for (let i = 0; i < 4; i++) {
-        g.fillStyle = '#6d737d';
-        const x = (rnd() * 13) | 0, y = (rnd() * 14) | 0;
-        g.fillRect(x, y, 3 + ((rnd() * 2) | 0), 1);
-        g.fillRect(x + 2, y, 1, 2);
-      }
-      break;
-    }
-    case 4: { // spare plank
-      base('#c08b4f');
-      speck(50, ['#b27f45', '#cf9a5d', '#a97540']);
-      for (let y = 0; y < 16; y += 4) { g.fillStyle = '#8f6234'; g.fillRect(0, y, 16, 1); }
-      break;
-    }
-    case 5: { // timber side
-      base('#7c5233');
-      for (let x = 1; x < 16; x += 4) { g.fillStyle = '#664227'; g.fillRect(x, 0, 1, 16); }
-      for (let x = 3; x < 16; x += 4) { g.fillStyle = '#8d6039'; g.fillRect(x, 0, 1, 16); }
-      speck(55, ['#5d3a22', '#94663c', '#557f36']);
-      break;
-    }
-    case 6: { // timber top rings
-      base('#b0895b');
-      g.strokeStyle = '#8a6440'; g.lineWidth = 1;
-      for (let i = 0; i < 3; i++) g.strokeRect(2 + i * 2.4, 2 + i * 2.4, 12 - i * 4.8, 12 - i * 4.8);
-      g.fillStyle = '#6f4a2c'; g.fillRect(7, 7, 2, 2);
-      speck(35, ['#a17c51', '#c19a6c']);
-      break;
-    }
-    case 7: { // leaves
-      base('#357b3f');
-      for (let i = 0; i < 40; i++) {
-        g.fillStyle = ['#2c6b36', '#3f8f46', '#276031', '#4d9c52'][(rnd() * 4) | 0];
-        g.fillRect((rnd() * 15) | 0, (rnd() * 15) | 0, 2, 2);
-      }
-      g.fillStyle = '#1f5229';
-      for (let i = 0; i < 10; i++) g.fillRect((rnd() * 16) | 0, (rnd() * 16) | 0, 1, 1);
-      break;
-    }
-    case 8: { // ember ore
-      base('#8d939e');
-      speck(55, ['#7c828c', '#9aa1ac']);
-      for (let i = 0; i < 5; i++) {
-        const x = (rnd() * 13) | 0, y = (rnd() * 13) | 0;
-        g.fillStyle = '#ff9a3c'; g.fillRect(x, y, 2, 2);
-        g.fillStyle = '#ffd166'; g.fillRect(x, y, 1, 1);
-      }
-      break;
-    }
-    case 9: { // frost ore
-      base('#8d939e');
-      speck(55, ['#7c828c', '#9aa1ac']);
-      for (let i = 0; i < 5; i++) {
-        const x = (rnd() * 13) | 0, y = (rnd() * 13) | 0;
-        g.fillStyle = '#5fd8f2'; g.fillRect(x, y, 2, 2);
-        g.fillStyle = '#c8fbff'; g.fillRect(x, y, 1, 1);
-      }
-      break;
-    }
-    case 10: { // sky shard
-      base('#1b1140');
-      for (let i = 0; i < 5; i++) {
-        const x = 1 + ((rnd() * 12) | 0), y = 1 + ((rnd() * 12) | 0);
-        g.fillStyle = i % 2 ? '#6ff2ff' : '#b98bff';
-        g.fillRect(x, y, 2, 3);
-        g.fillStyle = '#eaffff';
-        g.fillRect(x, y, 1, 1);
-      }
-      g.fillStyle = 'rgba(126,240,255,0.35)';
-      g.fillRect(0, 0, 16, 1); g.fillRect(0, 15, 16, 1);
-      break;
-    }
-    case 11: { // sunstone top
-      base('#f0c253');
-      for (let i = 0; i < 26; i++) {
-        g.fillStyle = ['#ffe08a', '#e6b13d', '#ffd166', '#d9a63c'][(rnd() * 4) | 0];
-        g.fillRect((rnd() * 15) | 0, (rnd() * 15) | 0, 2, 2);
-      }
-      g.strokeStyle = '#ffe9a8'; g.strokeRect(5, 5, 6, 6);
-      break;
-    }
-    case 12: { // sunstone side
-      base('#d9a63c');
-      for (let y = 2; y < 16; y += 4) { g.fillStyle = '#b9872c'; g.fillRect(0, y, 16, 1); }
-      speck(40, ['#f0c253', '#ffe08a', '#c4912f']);
-      break;
-    }
-    case 13: { // sun bridge
-      base('#f6c968');
-      for (let y = 0; y < 16; y += 3) { g.fillStyle = '#c9943a'; g.fillRect(0, y, 16, 1); }
-      for (let x = 2; x < 16; x += 5) {
-        g.fillStyle = '#7ef0ff'; g.fillRect(x, 6, 1, 4);
-        g.fillStyle = 'rgba(126,240,255,0.5)'; g.fillRect(x - 1, 7, 3, 2);
-      }
-      break;
-    }
-    case 14: { // deepstone
-      base('#3b404c');
-      for (let i = 0; i < 26; i++) {
-        g.fillStyle = ['#333844', '#464c59', '#2c303a', '#515865'][(rnd() * 4) | 0];
-        g.fillRect((rnd() * 14) | 0, (rnd() * 14) | 0, 2, 2);
-      }
-      break;
-    }
-    default: {
-      base('#8d939e');
-      speck(50, ['#7c828c', '#9aa1ac']);
-    }
-  }
-  return c;
-}
-
-function buildAtlas() {
-  const canvas = document.createElement('canvas');
-  canvas.width = TILE * ATLAS_COLS;
-  canvas.height = TILE * ATLAS_COLS;
-  const g = canvas.getContext('2d');
-  g.imageSmoothingEnabled = false;
-  for (let i = 0; i < ATLAS_COLS * ATLAS_COLS; i++) {
-    const tile = tileCanvas(i);
-    atlasTiles[i] = tile;
-    g.drawImage(tile, (i % 4) * TILE, ((i / 4) | 0) * TILE);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.magFilter = THREE.NearestFilter;
-  tex.minFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.encoding = THREE.sRGBEncoding;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-const atlas = buildAtlas();
-
-// ---------------------------------------------------------------- renderer / scene
-const canvas = document.getElementById('game');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.setSize(window.innerWidth, window.innerHeight, false);
-renderer.outputEncoding = THREE.sRGBEncoding;
-
-const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(0x2b4666, 110, 330);
-
-const camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.08, 800);
-
-const terrainMat = new THREE.MeshBasicMaterial({ map: atlas, vertexColors: true });
-
-// Sky dome: a huge inverted sphere with a baked dusk gradient.
-function buildSky() {
-  const geo = new THREE.SphereGeometry(430, 32, 20);
-  const pos = geo.attributes.position;
-  const colors = new Float32Array(pos.count * 3);
-  const top = new THREE.Color(0x081029);
-  const mid = new THREE.Color(0x1e4468);
-  const horizon = new THREE.Color(0xc98a5e);
-  const below = new THREE.Color(0x172233);
-  const c = new THREE.Color();
-  for (let i = 0; i < pos.count; i++) {
-    const t = clamp(pos.getY(i) / 430, -1, 1);
-    if (t >= 0) {
-      if (t < 0.28) c.copy(horizon).lerp(mid, smooth(t / 0.28));
-      else c.copy(mid).lerp(top, smooth((t - 0.28) / 0.72));
-    } else {
-      c.copy(horizon).lerp(below, smooth(-t / 0.4));
-    }
-    colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
-  }
-  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false, depthWrite: false });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.renderOrder = -10;
-  mesh.frustumCulled = false;
-  scene.add(mesh);
-  return mesh;
-}
-const skyDome = buildSky();
-
-// Stars in the upper sky.
-function buildStars() {
-  const count = 420;
-  const positions = new Float32Array(count * 3);
-  const rnd = mulberry32(77);
-  for (let i = 0; i < count; i++) {
-    const theta = rnd() * Math.PI * 2;
-    const phi = Math.acos(0.15 + rnd() * 0.85);
-    const r = 410;
-    positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-    positions[i * 3 + 1] = r * Math.cos(phi);
-    positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  const mat = new THREE.PointsMaterial({ color: 0xd6e9ff, size: 1.7, sizeAttenuation: false, transparent: true, opacity: 0.8, fog: false, depthWrite: false });
-  const pts = new THREE.Points(geo, mat);
-  pts.renderOrder = -9;
-  scene.add(pts);
-  return pts;
-}
-const stars = buildStars();
-
-function radialTexture(inner, outer) {
-  const c = document.createElement('canvas');
-  c.width = 128; c.height = 128;
-  const g = c.getContext('2d');
-  const grad = g.createRadialGradient(64, 64, 2, 64, 64, 62);
-  grad.addColorStop(0, inner);
-  grad.addColorStop(0.35, outer);
-  grad.addColorStop(1, 'rgba(0,0,0,0)');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 128, 128);
-  const tex = new THREE.CanvasTexture(c);
-  tex.encoding = THREE.sRGBEncoding;
-  return tex;
-}
-
-const sunTex = radialTexture('rgba(255,246,214,1)', 'rgba(255,176,88,0.55)');
-const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: sunTex, transparent: true, depthWrite: false, fog: false, blending: THREE.AdditiveBlending }));
-sunSprite.scale.set(90, 90, 1);
-sunSprite.position.set(-170, 95, -330);
-scene.add(sunSprite);
-
-const shardGlowTex = radialTexture('rgba(220,255,255,0.95)', 'rgba(110,235,255,0.42)');
-const goldGlowTex = radialTexture('rgba(255,244,205,1)', 'rgba(255,186,80,0.5)');
-
-// Drifting cloud clusters (pure decoration, not part of the voxel world).
-const cloudGroup = new THREE.Group();
-scene.add(cloudGroup);
-{
-  const cloudMat = new THREE.MeshBasicMaterial({ color: 0xdfe9f6, transparent: true, opacity: 0.5, fog: true });
-  const cloudGeo = new THREE.BoxGeometry(1, 1, 1);
-  const rnd = mulberry32(404);
-  for (let i = 0; i < 14; i++) {
-    const cluster = new THREE.Group();
-    const a = rnd() * Math.PI * 2;
-    const rad = 60 + rnd() * 130;
-    cluster.position.set(CX + Math.cos(a) * rad, 26 + rnd() * 22, CZ + Math.sin(a) * rad);
-    const parts = 3 + ((rnd() * 4) | 0);
-    for (let j = 0; j < parts; j++) {
-      const m = new THREE.Mesh(cloudGeo, cloudMat);
-      m.scale.set(4 + rnd() * 7, 1.4 + rnd() * 1.4, 3 + rnd() * 5);
-      m.position.set((rnd() - 0.5) * 11, (rnd() - 0.5) * 1.6, (rnd() - 0.5) * 9);
-      cluster.add(m);
-    }
-    cloudGroup.add(cluster);
-  }
-}
-
-// ---------------------------------------------------------------- world data
-const blocks = new Uint8Array(W * H * D);
-const topMap = new Int16Array(W * D);
-const bottomMap = new Int16Array(W * D);
-const shardCells = [];      // { x, y, z } of shard blocks still buried
-const shardSprites = [];
-
-const idx = (x, y, z) => (y * D + z) * W + x;
-
-function inBounds(x, y, z) { return x >= 0 && x < W && y >= 0 && y < H && z >= 0 && z < D; }
-function getBlock(x, y, z) {
-  if (x < 0 || x >= W || y < 0 || y >= H || z < 0 || z >= D) return AIR;
-  return blocks[idx(x, y, z)];
-}
-function setRaw(x, y, z, id) {
-  if (!inBounds(x, y, z)) return;
-  blocks[idx(x, y, z)] = id;
-}
-function topSolidAt(x, z) {
-  if (x < 0 || x >= W || z < 0 || z >= D) return -1;
-  for (let y = H - 1; y >= 0; y--) if (SOLID[getBlock(x, y, z)]) return y;
-  return -1;
-}
-function bottomSolidAt(x, z) {
-  if (x < 0 || x >= W || z < 0 || z >= D) return -1;
-  for (let y = 0; y < H; y++) if (SOLID[getBlock(x, y, z)]) return y;
-  return -1;
-}
-function columnHasSolid(x, z) { return topSolidAt(x, z) >= 0; }
-
-// ---------------------------------------------------------------- world generation
-let worldSeed = 1337;
-
-function isleDistance(x, z) {
-  const dx = (x + 0.5 - CX) / ISLE_R;
-  const dz = (z + 0.5 - CZ) / ISLE_R;
-  let d = Math.sqrt(dx * dx + dz * dz);
-  d += (valueNoise(x * 0.13, z * 0.13, worldSeed) - 0.5) * 0.14;
-  return d;
-}
-
-function buildGoldenIsle() {
-  if (goldenBeacon) { scene.remove(goldenBeacon); goldenBeacon = null; }
-  for (let dx = -GOLD.r - 1; dx <= GOLD.r + 1; dx++) {
-    for (let dz = -GOLD.r - 1; dz <= GOLD.r + 1; dz++) {
-      const d = Math.sqrt(dx * dx + dz * dz) / GOLD.r;
-      if (d > 1.08) continue;
-      const x = Math.round(GOLD.x + dx);
-      const z = Math.round(GOLD.z + dz);
-      if (x < 0 || x >= W || z < 0 || z >= D) continue;
-      const top = GOLD.top - (d > 0.82 ? 1 : 0);
-      const depth = 3 + Math.round((1 - d) * 2);
-      for (let y = top - depth; y <= top; y++) {
-        let id = STONE;
-        if (y >= top - 1) id = GOLDSTONE;
-        else if (y === top - depth) id = GOLDSTONE;
-        setRaw(x, y, z, id);
-      }
-    }
-  }
-  // A small tower and its crown at the centre.
-  for (let i = 0; i < 4; i++) setRaw(GOLD.x, GOLD.top + 1 + i, GOLD.z, GOLDSTONE);
-  setRaw(GOLD.x, GOLD.top + 5, GOLD.z, BRIDGE);
-
-  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: goldGlowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.85 }));
-  glow.scale.set(16, 16, 1);
-  glow.position.set(GOLD.x + 0.5, GOLD.top + 6, GOLD.z + 0.5);
-  scene.add(glow);
-  goldenBeacon = glow;
-}
-let goldenBeacon = null;
-
-function plantTree(x, z, rnd) {
-  const top = topSolidAt(x, z);
-  if (top < 0) return;
-  const trunk = 3 + ((rnd() * 2) | 0);
-  const leafBase = top + trunk - 1;
-  for (let i = 1; i <= trunk; i++) setRaw(x, top + i, z, LOG);
-  for (let dy = -1; dy <= 2; dy++) {
-    const rr = dy === 2 ? 1 : 2;
-    for (let dx = -rr; dx <= rr; dx++) {
-      for (let dz = -rr; dz <= rr; dz++) {
-        if (dx === 0 && dz === 0 && dy < 2) continue;
-        if (Math.abs(dx) === rr && Math.abs(dz) === rr && rnd() < 0.55) continue;
-        const lx = x + dx, ly = leafBase + dy, lz = z + dz;
-        if (inBounds(lx, ly, lz) && getBlock(lx, ly, lz) === AIR) setRaw(lx, ly, lz, LEAVES);
-      }
-    }
-  }
-}
-
-function spawnShards(rnd) {
-  const spots = [];
-  let attempts = 0;
-  while (spots.length < 11 && attempts < 900) {
-    attempts++;
-    const x = 8 + ((rnd() * (W - 16)) | 0);
-    const z = 8 + ((rnd() * (D - 16)) | 0);
-    const d = isleDistance(x, z);
-    if (d < 0.3 || d > 0.76) continue;
-    const bottom = bottomSolidAt(x, z);
-    if (bottom < 2) continue;
-    if (getBlock(x, bottom - 1, z) !== AIR) continue;
-    if (spots.some((s) => Math.hypot(s.x - x, s.z - z) < 6)) continue;
-    if (z < CZ - ISLE_R * 0.7) continue; // keep the sun-bridge lane clear
-    setRaw(x, bottom - 1, z, SHARD);
-    spots.push({ x, z, y: bottom - 1 });
-  }
-  return spots;
-}
-
-function generateWorld(seed) {
-  worldSeed = seed;
-  blocks.fill(0);
-  topMap.fill(-1);
-  bottomMap.fill(-1);
-  shardCells.length = 0;
-
-  const rnd = mulberry32(seed);
-  const trees = [];
-
-  for (let x = 0; x < W; x++) {
-    for (let z = 0; z < D; z++) {
-      const d = isleDistance(x, z);
-      if (d > 1) continue;
-      const rim = d > 0.9 ? 1 : 0;
-      const n = valueNoise(x * 0.19 + 3.7, z * 0.19 - 8.1, seed) - 0.5;
-      const top = ISLE_TOP + Math.round(n * 2.0) - rim - (d > 0.72 ? 1 : 0);
-      const depth = 3 + Math.round((1 - d) * 2.2 + (valueNoise(x * 0.31, z * 0.31, seed) - 0.5) * 2);
-      const bottom = Math.max(2, top - depth);
-
-      topMap[x + z * W] = top;
-      bottomMap[x + z * W] = bottom;
-
-      for (let y = bottom; y <= top; y++) {
-        let id;
-        if (y === top) id = GRASS;
-        else if (y >= top - 2) id = DIRT;
-        else if (y === bottom) id = BEDROCK;
-        else id = STONE;
-
-        if (y < top - 2) {
-          const oreRoll = rnd();
-          if (oreRoll < 0.022) id = EMBER;
-          else if (oreRoll < 0.038) id = FROST;
-        }
-        setRaw(x, y, z, id);
-      }
-
-      // Ore veins scattered through the stone.
-      if (top - bottom > 4 && rnd() < 0.06) {
-        const vy = bottom + 1 + ((rnd() * Math.max(1, top - bottom - 3)) | 0);
-        const kind = rnd() < 0.55 ? EMBER : FROST;
-        const vein = 2 + ((rnd() * 3) | 0);
-        for (let i = 0; i < vein; i++) {
-          const vx = x + ((rnd() * 3) | 0) - 1;
-          const vz = z + ((rnd() * 3) | 0) - 1;
-          const vy2 = vy + ((rnd() * 3) | 0) - 1;
-          if (inBounds(vx, vy2, vz) && getBlock(vx, vy2, vz) === STONE) setRaw(vx, vy2, vz, kind);
-        }
-      }
-    }
-  }
-
-  // Trees, kept off the centre and apart from one another.
-  for (let tries = 0; tries < 40 && trees.length < 6; tries++) {
-    const x = 14 + ((rnd() * (W - 28)) | 0);
-    const z = 14 + ((rnd() * (D - 28)) | 0);
-    if (isleDistance(x, z) > 0.66) continue;
-    if (Math.hypot(x - CX, z - CZ) < 5) continue;
-    if (trees.some((t) => Math.hypot(t.x - x, t.z - z) < 8)) continue;
-    if (topSolidAt(x, z) < 0) continue;
-    trees.push({ x, z });
-    plantTree(x, z, rnd);
-  }
-
-  buildGoldenIsle();
-  shardCells.push(...spawnShards(rnd));
-  bridgeBuilt = false;
-  bridgeCells.length = 0;
-}
-
-// ---------------------------------------------------------------- chunk meshing
-const chunkGroup = new THREE.Group();
-scene.add(chunkGroup);
-const chunkMeshes = new Map();
-const dirtyChunks = new Set();
-
-const UV_INSET = 0.008;
-function tileUV(tile) {
-  const col = tile % ATLAS_COLS;
-  const row = (tile / ATLAS_COLS) | 0;
-  return {
-    u0: (col + UV_INSET) / ATLAS_COLS,
-    u1: (col + 1 - UV_INSET) / ATLAS_COLS,
-    v0: 1 - (row + 1 - UV_INSET) / ATLAS_COLS,
-    v1: 1 - (row + UV_INSET) / ATLAS_COLS,
-  };
-}
-
-const FACES = [
-  { off: [0, 1, 0], corners: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]], uv: [[0, 0], [0, 1], [1, 1], [1, 0]], shade: 1.0, tile: 'top' },
-  { off: [0, -1, 0], corners: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], uv: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 0.52, tile: 'bottom' },
-  { off: [1, 0, 0], corners: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], uv: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 0.86, tile: 'side' },
-  { off: [-1, 0, 0], corners: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], uv: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 0.86, tile: 'side' },
-  { off: [0, 0, 1], corners: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], uv: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 0.7, tile: 'side' },
-  { off: [0, 0, -1], corners: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], uv: [[0, 0], [1, 0], [1, 1], [0, 1]], shade: 0.7, tile: 'side' },
-];
-
-function blockVariation(x, y, z) {
-  const h = Math.sin(x * 12.9898 + y * 78.233 + z * 37.719) * 43758.5453;
-  return 0.93 + (h - Math.floor(h)) * 0.11;
-}
-
-function rebuildChunk(cx, cz) {
-  const key = cx + ',' + cz;
-  const old = chunkMeshes.get(key);
-  if (old) {
-    chunkGroup.remove(old);
-    old.geometry.dispose();
-    chunkMeshes.delete(key);
-  }
-  const positions = [];
-  const uvs = [];
-  const colors = [];
-  const indices = [];
-  let vi = 0;
-  const x0 = cx * CHUNK;
-  const z0 = cz * CHUNK;
-
-  for (let x = x0; x < x0 + CHUNK; x++) {
-    for (let z = z0; z < z0 + CHUNK; z++) {
-      for (let y = 0; y < H; y++) {
-        const id = getBlock(x, y, z);
-        if (id === AIR || !SOLID[id]) continue;
-        const def = DEFS[id];
-        const glow = def.glow ? 0.16 : 0;
-        const vari = blockVariation(x, y, z);
-        for (let f = 0; f < FACES.length; f++) {
-          const face = FACES[f];
-          const nx = x + face.off[0], ny = y + face.off[1], nz = z + face.off[2];
-          const neighbor = getBlock(nx, ny, nz);
-          if (neighbor !== AIR) continue;
-          const tileIdx = def.tiles[face.tile];
-          const tu = tileUV(tileIdx);
-          const shade = Math.min(1, face.shade + glow) * vari;
-          const uvc = face.uv;
-          for (let v = 0; v < 4; v++) {
-            const corner = face.corners[v];
-            positions.push(x + corner[0], y + corner[1], z + corner[2]);
-            uvs.push(tu.u0 + uvc[v][0] * (tu.u1 - tu.u0), tu.v0 + uvc[v][1] * (tu.v1 - tu.v0));
-            colors.push(shade, shade, shade);
-          }
-          indices.push(vi, vi + 1, vi + 2, vi, vi + 2, vi + 3);
-          vi += 4;
-        }
-      }
-    }
-  }
-
-  if (!positions.length) return;
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.setIndex(indices);
-  geo.computeBoundingSphere();
-  const mesh = new THREE.Mesh(geo, terrainMat);
-  mesh.matrixAutoUpdate = false;
-  mesh.updateMatrix();
-  chunkMeshes.set(key, mesh);
-  chunkGroup.add(mesh);
-}
-
-function rebuildAllChunks() {
-  for (let cx = 0; cx < CHUNKS_X; cx++) {
-    for (let cz = 0; cz < CHUNKS_Z; cz++) rebuildChunk(cx, cz);
-  }
-}
-
-function markDirty(x, z) {
-  const cx = Math.floor(x / CHUNK);
-  const cz = Math.floor(z / CHUNK);
-  dirtyChunks.add(cx + ',' + cz);
-  if (x % CHUNK === 0 && cx > 0) dirtyChunks.add((cx - 1) + ',' + cz);
-  if (x % CHUNK === CHUNK - 1 && cx < CHUNKS_X - 1) dirtyChunks.add((cx + 1) + ',' + cz);
-  if (z % CHUNK === 0 && cz > 0) dirtyChunks.add(cx + ',' + (cz - 1));
-  if (z % CHUNK === CHUNK - 1 && cz < CHUNKS_Z - 1) dirtyChunks.add(cx + ',' + (cz + 1));
-}
-
-function flushDirty() {
-  if (!dirtyChunks.size) return;
-  for (const key of dirtyChunks) {
-    const [cx, cz] = key.split(',').map(Number);
-    rebuildChunk(cx, cz);
-  }
-  dirtyChunks.clear();
-}
-
-// ---------------------------------------------------------------- shard glow sprites
-function clearShardSprites() {
-  for (const s of shardSprites) scene.remove(s);
-  shardSprites.length = 0;
-}
-
-function addShardSprite(cell) {
-  const mat = new THREE.SpriteMaterial({ map: shardGlowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.9 });
-  const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(2.6, 2.6, 1);
-  sprite.position.set(cell.x + 0.5, cell.y + 0.5, cell.z + 0.5);
-  sprite.userData.baseY = cell.y + 0.5;
-  sprite.userData.cellX = cell.x;
-  sprite.userData.cellY = cell.y;
-  sprite.userData.cellZ = cell.z;
-  sprite.userData.phase = Math.random() * Math.PI * 2;
-  scene.add(sprite);
-  shardSprites.push(sprite);
-}
-
-// ---------------------------------------------------------------- particles
-const MAX_PARTICLES = 300;
-const particleGeo = new THREE.BoxGeometry(1, 1, 1);
-const particleMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-const particleMesh = new THREE.InstancedMesh(particleGeo, particleMat, MAX_PARTICLES);
-particleMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-particleMesh.count = 0;
-particleMesh.frustumCulled = false;
-scene.add(particleMesh);
-const particles = [];
-const dummy = new THREE.Object3D();
-const tmpColor = new THREE.Color();
-
-const BLOCK_TINT = {
-  [GRASS]: 0x63b356, [DIRT]: 0x8a5a3c, [STONE]: 0x8d939e, [LOG]: 0x7c5233,
-  [LEAVES]: 0x357b3f, [EMBER]: 0xff9a3c, [FROST]: 0x5fd8f2, [SHARD]: 0x8ff6ff,
-  [GOLDSTONE]: 0xf0c253, [BRIDGE]: 0xf6c968, [BEDROCK]: 0x3b404c,
-};
-
-function spawnParticle(x, y, z, vx, vy, vz, size, life, color, rotSpeed) {
-  if (particles.length >= MAX_PARTICLES) particles.shift();
-  particles.push({
-    pos: new THREE.Vector3(x, y, z),
-    vel: new THREE.Vector3(vx, vy, vz),
-    size, life, maxLife: life,
-    rot: new THREE.Vector3(Math.random() * 3, Math.random() * 3, Math.random() * 3),
-    rotSpeed: rotSpeed || 2,
-    color: new THREE.Color(color),
-  });
-}
-
-function burstBlock(x, y, z, id, count, power) {
-  const color = BLOCK_TINT[id] || 0xffffff;
-  for (let i = 0; i < count; i++) {
-    spawnParticle(
-      x + Math.random(), y + Math.random(), z + Math.random(),
-      (Math.random() - 0.5) * power, (Math.random() - 0.2) * power, (Math.random() - 0.5) * power,
-      0.07 + Math.random() * 0.1, 0.35 + Math.random() * 0.4, color, 3,
-    );
-  }
-}
-
-function updateParticles(dt) {
-  for (let i = particles.length - 1; i >= 0; i--) {
-    const p = particles[i];
-    p.life -= dt;
-    if (p.life <= 0) { particles.splice(i, 1); continue; }
-    p.vel.y -= 16 * dt;
-    p.pos.addScaledVector(p.vel, dt);
-    if (p.pos.y < -40) { particles.splice(i, 1); continue; }
-    p.rot.x += p.rotSpeed * dt;
-    p.rot.y += p.rotSpeed * 0.7 * dt;
-  }
-  particleMesh.count = particles.length;
-  for (let i = 0; i < particles.length; i++) {
-    const p = particles[i];
-    const lifeT = clamp(p.life / p.maxLife, 0, 1);
-    dummy.position.copy(p.pos);
-    dummy.rotation.set(p.rot.x, p.rot.y, p.rot.z);
-    dummy.scale.setScalar(p.size * (0.4 + lifeT * 0.8));
-    dummy.updateMatrix();
-    particleMesh.setMatrixAt(i, dummy.matrix);
-    tmpColor.copy(p.color);
-    particleMesh.setColorAt(i, tmpColor);
-  }
-  particleMesh.instanceMatrix.needsUpdate = true;
-  if (particleMesh.instanceColor) particleMesh.instanceColor.needsUpdate = true;
-}
-
-// ---------------------------------------------------------------- audio
-let audioCtx = null;
-let masterGain = null;
-
-function ensureAudio() {
-  if (audioCtx) {
-    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-    return audioCtx;
-  }
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  if (!Ctx) return null;
-  audioCtx = new Ctx();
-  masterGain = audioCtx.createGain();
-  masterGain.gain.value = 0.55;
-  masterGain.connect(audioCtx.destination);
-  return audioCtx;
-}
-
-function tone(freq, dur, type, gain, slideTo, delay) {
-  const ctx = ensureAudio();
-  if (!ctx) return;
-  const t0 = ctx.currentTime + (delay || 0);
-  const osc = ctx.createOscillator();
-  const g = ctx.createGain();
-  osc.type = type || 'sine';
-  osc.frequency.setValueAtTime(freq, t0);
-  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
-  g.gain.setValueAtTime(0.0001, t0);
-  g.gain.exponentialRampToValueAtTime(gain || 0.09, t0 + 0.012);
-  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  osc.connect(g); g.connect(masterGain);
-  osc.start(t0);
-  osc.stop(t0 + dur + 0.02);
-}
-
-function noiseBurst(dur, gain, lowpass) {
-  const ctx = ensureAudio();
-  if (!ctx) return;
-  const len = Math.floor(ctx.sampleRate * dur);
-  const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-  const src = ctx.createBufferSource();
-  src.buffer = buffer;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'lowpass';
-  filter.frequency.value = lowpass || 500;
-  const g = ctx.createGain();
-  g.gain.value = gain || 0.2;
-  src.connect(filter); filter.connect(g); g.connect(masterGain);
-  src.start();
-}
-
-const sfx = {
-  mine() {
-    tone(210, 0.09, 'square', 0.055, 140);
-    noiseBurst(0.08, 0.1, 900);
-  },
-  place() {
-    tone(300, 0.07, 'triangle', 0.07, 380);
-    tone(150, 0.05, 'sine', 0.05, 120);
-  },
-  jump() { tone(320, 0.1, 'sine', 0.035, 440); },
-  flip() {
-    tone(150, 0.4, 'sine', 0.08, 620, 0);
-    tone(225, 0.35, 'triangle', 0.04, 900, 0.05);
-    noiseBurst(0.35, 0.09, 1600);
-  },
-  shard() {
-    [660, 880, 1320, 1760].forEach((f, i) => tone(f, 0.22, 'sine', 0.06, f * 1.02, i * 0.075));
-  },
-  ore() { tone(420, 0.12, 'triangle', 0.05, 560); },
-  bridge() {
-    [262, 330, 392, 523, 659].forEach((f, i) => tone(f, 0.5, 'sine', 0.05, f, i * 0.11));
-    noiseBurst(0.8, 0.06, 2200);
-  },
-  crumble() {
-    noiseBurst(1.3, 0.28, 320);
-    tone(70, 0.9, 'sawtooth', 0.05, 42);
-  },
-  win() {
-    [523, 659, 784, 1046, 1318].forEach((f, i) => tone(f, 0.55, 'triangle', 0.07, f, i * 0.12));
-  },
-  fail() {
-    [392, 330, 262, 196].forEach((f, i) => tone(f, 0.5, 'sine', 0.07, f * 0.98, i * 0.13));
-  },
-  deny() { tone(120, 0.09, 'square', 0.04, 90); },
-};
-
-// ---------------------------------------------------------------- player and state
-const player = {
-  pos: new THREE.Vector3(CX + 0.5, 0, CZ + 0.5),
-  vel: new THREE.Vector3(),
-  gravityDir: -1,   // -1 pulls down (topside), +1 pulls up (underside)
-  onGround: false,
-  coyote: 0,
-  yaw: 0,
-  pitch: -0.12,
-  halfW: 0.3,
-  halfH: 0.85,
-  flipCooldown: 0,
-  walkPhase: 0,
-};
-
-const state = {
-  mode: 'title',           // title | play | paused | won | failed
-  shards: 0,
-  elapsed: 0,
-  crumbleTimer: 30,
-  crumbleCycles: 0,
-  crumbleActive: true,
-  bridgeBuilt: false,
-  inventory: Object.assign({}, START_KIT),
-  slot: 0,
-  bestTime: 0,
-  toastTimer: 0,
-  shake: 0,
-  started: false,
-};
-
-let bridgeCells = [];
-let bridgeBuilt = false;
-
-// ---------------------------------------------------------------- collision + physics
-function playerCollides(px, py, pz) {
-  const hw = player.halfW, hh = player.halfH;
-  const x0 = Math.floor(px - hw + 0.001), x1 = Math.floor(px + hw - 0.001);
-  const y0 = Math.floor(py - hh + 0.001), y1 = Math.floor(py + hh - 0.001);
-  const z0 = Math.floor(pz - hw + 0.001), z1 = Math.floor(pz + hw - 0.001);
-  for (let x = x0; x <= x1; x++) {
-    for (let y = y0; y <= y1; y++) {
-      for (let z = z0; z <= z1; z++) {
-        if (SOLID[getBlock(x, y, z)]) return true;
-      }
-    }
-  }
-  return false;
-}
-
-function moveAxis(axis, delta) {
-  if (!delta) return false;
-  const steps = Math.max(1, Math.ceil(Math.abs(delta) / 0.12));
-  const step = delta / steps;
-  let blocked = false;
-  for (let i = 0; i < steps; i++) {
-    player.pos[axis] += step;
-    if (playerCollides(player.pos.x, player.pos.y, player.pos.z)) {
-      player.pos[axis] -= step;
-      blocked = true;
-      break;
-    }
-  }
-  return blocked;
-}
-
-function updatePlayer(dt) {
-  const up = -player.gravityDir;
-  player.flipCooldown = Math.max(0, player.flipCooldown - dt);
-
-  // Horizontal wish direction from the facts of yaw, not the camera roll.
-  const fx = -Math.sin(player.yaw), fz = -Math.cos(player.yaw);
-  const rx = Math.cos(player.yaw), rz = -Math.sin(player.yaw);
-  let mx = 0, mz = 0;
-  // On the underside the camera is rolled 180°, so screen-right is world-left:
-  // mirror strafing there or A/D would move the wrong way on screen.
-  const strafe = player.gravityDir === 1 ? -1 : 1;
-  if (keys.has('KeyW')) { mx += fx; mz += fz; }
-  if (keys.has('KeyS')) { mx -= fx; mz -= fz; }
-  if (keys.has('KeyD')) { mx += rx * strafe; mz += rz * strafe; }
-  if (keys.has('KeyA')) { mx -= rx * strafe; mz -= rz * strafe; }
-  const len = Math.hypot(mx, mz);
-  if (len > 1e-4) { mx /= len; mz /= len; }
-  const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
-  const speed = 5.4 * (sprint ? 1.55 : 1);
-  const accel = player.onGround ? 16 : 7;
-
-  player.vel.x = lerp(player.vel.x, mx * speed, clamp(accel * dt, 0, 1));
-  player.vel.z = lerp(player.vel.z, mz * speed, clamp(accel * dt, 0, 1));
-
-  // Jump away from whichever side of the isle you are standing on.
-  if (keys.has('Space') && (player.onGround || player.coyote > 0)) {
-    player.vel.y = up * 8.6 + player.gravityDir * 0.0;
-    player.onGround = false;
-    player.coyote = 0;
-    sfx.jump();
-  }
-
-  player.vel.y += player.gravityDir * 27 * dt;
-  player.vel.y = clamp(player.vel.y, -32, 32);
-
-  player.coyote = Math.max(0, player.coyote - dt);
-  const wasGround = player.onGround;
-  player.onGround = false;
-
-  const hitY = moveAxis('y', player.vel.y * dt);
-  if (hitY) {
-    if (player.vel.y * player.gravityDir < 0) player.onGround = true;
-    player.vel.y = 0;
-  }
-
-  const hitX = moveAxis('x', player.vel.x * dt);
-  if (hitX) {
-    // Step up one block if the ground allows it (also works on the underside).
-    const savedY = player.pos.y;
-    player.pos.y += up * 1.05;
-    if (playerCollides(player.pos.x, player.pos.y, player.pos.z) || moveAxis('x', player.vel.x * dt)) {
-      player.pos.y = savedY;
-      player.vel.x = 0;
-    }
-  }
-  const hitZ = moveAxis('z', player.vel.z * dt);
-  if (hitZ) {
-    const savedY = player.pos.y;
-    player.pos.y += up * 1.05;
-    if (playerCollides(player.pos.x, player.pos.y, player.pos.z) || moveAxis('z', player.vel.z * dt)) {
-      player.pos.y = savedY;
-      player.vel.z = 0;
-    }
-  }
-
-  // Ground probe keeps coyote time honest on the underside and the crown.
-  if (!player.onGround) {
-    const probe = 0.08;
-    if (playerCollides(player.pos.x, player.pos.y + player.gravityDir * probe, player.pos.z)) {
-      player.onGround = true;
-    }
-  }
-
-  player.coyote = player.onGround ? 0.11 : Math.max(0, player.coyote - dt);
-
-  if (Math.abs(player.vel.x) + Math.abs(player.vel.z) > 0.4 && player.onGround) {
-    player.walkPhase += dt * 9;
-  } else {
-    player.walkPhase = 0;
-  }
-
-  // Out of the world: the sky keeps you, and the run is over.
-  if (player.pos.y < -30 || player.pos.y > 92) failRun();
-}
-
-// ---------------------------------------------------------------- interaction (mining / placing)
-function raycastVoxel(origin, dir, maxDist) {
-  let x = Math.floor(origin.x), y = Math.floor(origin.y), z = Math.floor(origin.z);
-  const stepX = dir.x > 0 ? 1 : -1;
-  const stepY = dir.y > 0 ? 1 : -1;
-  const stepZ = dir.z > 0 ? 1 : -1;
-  const tDeltaX = dir.x === 0 ? Infinity : Math.abs(1 / dir.x);
-  const tDeltaY = dir.y === 0 ? Infinity : Math.abs(1 / dir.y);
-  const tDeltaZ = dir.z === 0 ? Infinity : Math.abs(1 / dir.z);
-  let tMaxX = dir.x === 0 ? Infinity : (dir.x > 0 ? x + 1 - origin.x : origin.x - x) * tDeltaX;
-  let tMaxY = dir.y === 0 ? Infinity : (dir.y > 0 ? y + 1 - origin.y : origin.y - y) * tDeltaY;
-  let tMaxZ = dir.z === 0 ? Infinity : (dir.z > 0 ? z + 1 - origin.z : origin.z - z) * tDeltaZ;
-  let normal = [0, 0, 0];
-  let t = 0;
-
-  for (let i = 0; i < 256; i++) {
-    if (SOLID[getBlock(x, y, z)]) return { x, y, z, normal };
-    if (tMaxX < tMaxY && tMaxX < tMaxZ) { x += stepX; t = tMaxX; tMaxX += tDeltaX; normal = [-stepX, 0, 0]; }
-    else if (tMaxY < tMaxZ) { y += stepY; t = tMaxY; tMaxY += tDeltaY; normal = [0, -stepY, 0]; }
-    else { z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ; normal = [0, 0, -stepZ]; }
-    if (t > maxDist) break;
-  }
-  return null;
-}
-
-const aimDir = new THREE.Vector3();
-const aimOrigin = new THREE.Vector3();
-
-function currentTarget() {
-  camera.getWorldPosition(aimOrigin);
-  camera.getWorldDirection(aimDir);
-  return raycastVoxel(aimOrigin, aimDir, 6.2);
-}
-
-const highlight = new THREE.LineSegments(
-  new THREE.EdgesGeometry(new THREE.BoxGeometry(1.004, 1.004, 1.004)),
-  new THREE.LineBasicMaterial({ color: 0xa8f8ff, transparent: true, opacity: 0.95 }),
-);
-highlight.visible = false;
-scene.add(highlight);
-
-function blockOverlapsPlayer(bx, by, bz) {
-  const hw = player.halfW, hh = player.halfH;
-  return (
-    bx + 1 > player.pos.x - hw && bx < player.pos.x + hw &&
-    by + 1 > player.pos.y - hh && by < player.pos.y + hh &&
-    bz + 1 > player.pos.z - hw && bz < player.pos.z + hw
-  );
-}
-
-function selectedBlock() { return PALETTE[state.slot]; }
-
-function mineTarget() {
-  if (state.mode !== 'play') return false;
-  const target = currentTarget();
-  if (!target) return false;
-  const id = getBlock(target.x, target.y, target.z);
-  if (id === GOLDSTONE || id === BRIDGE) {
-    player.shake = Math.min(0.3, player.shake + 0.1);
-    sfx.deny();
-    toast('Sunstone holds. Only the isle own rock gives way.');
-    return false;
-  }
-  if (id === BEDROCK) {
-    sfx.deny();
-    toast('Deepstone is too dense to break.');
-    return false;
-  }
-  return breakBlock(target.x, target.y, target.z, true);
-}
-
-function breakBlock(x, y, z, byPlayer) {
-  const id = getBlock(x, y, z);
-  if (id === AIR) return false;
-  setRaw(x, y, z, AIR);
-  markDirty(x, z);
-  flushDirty();
-
-  if (id === SHARD) {
-    state.shards++;
-    sfx.shard();
-    burstBlock(x, y, z, SHARD, 22, 4);
-    removeShardSpriteAt(x, y, z);
-    if (state.shards >= MAX_SHARDS && !bridgeBuilt) {
-      buildBridge();
-    } else {
-      toast(`Sky Shard claimed — ${state.shards} of ${MAX_SHARDS}`);
-    }
-    updateHud(true);
-  } else if (id === EMBER || id === FROST) {
-    state.inventory[STONE] = (state.inventory[STONE] || 0) + 2;
-    sfx.ore();
-    burstBlock(x, y, z, id, 14, 3);
-    toast(id === EMBER ? 'Ember ore — +2 Ridgestone' : 'Frost ore — +2 Ridgestone');
-    updateHud(true);
-  } else {
-    if (id === GRASS || id === DIRT || id === STONE || id === LOG) {
-      state.inventory[id] = (state.inventory[id] || 0) + 1;
-    }
-    if (byPlayer) {
-      sfx.mine();
-      burstBlock(x, y, z, id, 9, 2.4);
-    }
-    updateHud(true);
-  }
-  // If the block we broke was the last support of a shard hanging below, drop it.
-  return true;
-}
-
-function placeSelected() {
-  if (state.mode !== 'play') return false;
-  const target = currentTarget();
-  if (!target) return false;
-  const id = selectedBlock();
-  if ((state.inventory[id] || 0) <= 0) {
-    sfx.deny();
-    toast(`No ${DEFS[id].name} left — mine more.`);
-    return false;
-  }
-  const px = target.x + target.normal[0];
-  const py = target.y + target.normal[1];
-  const pz = target.z + target.normal[2];
-  if (!inBounds(px, py, pz) || getBlock(px, py, pz) !== AIR) return false;
-  if (blockOverlapsPlayer(px, py, pz)) {
-    sfx.deny();
-    toast('Too close to build there.');
-    return false;
-  }
-  setRaw(px, py, pz, id);
-  markDirty(px, pz);
-  flushDirty();
-  state.inventory[id]--;
-  sfx.place();
-  burstBlock(px, py, pz, id, 5, 1.4);
-  updateHud(true);
-  return true;
-}
-
-function removeShardSpriteAt(x, y, z) {
-  for (let i = shardSprites.length - 1; i >= 0; i--) {
-    const s = shardSprites[i];
-    if (s.userData.cellX === x && s.userData.cellZ === z && s.userData.cellY === y) {
-      scene.remove(s);
-      shardSprites.splice(i, 1);
-      return;
-    }
-  }
-}
-
-// ---------------------------------------------------------------- gravity flip
-function findSupportColumn(x, z) {
-  const bx = Math.floor(x), bz = Math.floor(z);
-  let best = null;
-  let bestDist = Infinity;
-  for (let r = 0; r <= 4; r++) {
-    for (let dx = -r; dx <= r; dx++) {
-      for (let dz = -r; dz <= r; dz++) {
-        if (r > 0 && Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
-        const cx = bx + dx, cz = bz + dz;
-        const top = topSolidAt(cx, cz);
-        if (top < 0) continue;
-        const dist = Math.hypot(cx + 0.5 - x, cz + 0.5 - z);
-        if (dist < bestDist) {
-          bestDist = dist;
-          best = { x: cx, z: cz, top, bottom: bottomSolidAt(cx, cz) };
-        }
-      }
-    }
-    if (best) break;
-  }
-  return best;
-}
-
-function flipGravity() {
-  if (state.mode !== 'play' || player.flipCooldown > 0) return false;
-  const col = findSupportColumn(player.pos.x, player.pos.z);
-  if (!col) {
-    sfx.deny();
-    toast('Nothing above or below to hold you.');
-    return false;
-  }
-  const previous = player.gravityDir;
-  player.gravityDir = player.gravityDir === -1 ? 1 : -1;
-  player.vel.set(0, 0, 0);
-  player.onGround = false;
-  player.flipCooldown = 0.55;
-
-  if (player.gravityDir === 1) {
-    // Falling up: settle just beneath the lowest rock of this column.
-    player.pos.x = col.x + 0.5;
-    player.pos.z = col.z + 0.5;
-    player.pos.y = col.bottom - player.halfH - 0.03;
-  } else {
-    player.pos.x = col.x + 0.5;
-    player.pos.z = col.z + 0.5;
-    player.pos.y = col.top + 1 + player.halfH + 0.03;
-  }
-
-  // Push out of anything solid (the column can be a tree or a shard).
-  let guard = 0;
-  while (playerCollides(player.pos.x, player.pos.y, player.pos.z) && guard++ < 12) {
-    player.pos.y += (player.gravityDir === 1 ? -1 : 1) * 0.2;
-  }
-
-  sfx.flip();
-  player.shake = 0.5;
-  flashScreen();
-  burstBlock(Math.floor(player.pos.x), Math.floor(player.pos.y), Math.floor(player.pos.z), SHARD, 26, 6);
-  toast(player.gravityDir === 1 ? 'Gravity flipped — you walk the underside now.' : 'Gravity restored — back on the crown.');
-  updateHud(true);
-  return previous !== player.gravityDir;
-}
-
-// ---------------------------------------------------------------- crumble
-function collectColumns() {
-  const set = new Set();
-  for (let x = 0; x < W; x++) {
-    for (let z = 0; z < D; z++) {
-      if (columnHasSolid(x, z)) set.add(x + ',' + z);
-    }
-  }
-  return set;
-}
-
-function crumbleEdge() {
-  if (!state.crumbleActive) return;
-  const cols = collectColumns();
-  if (cols.size < 430) {
-    state.crumbleActive = false;
-    toast('The isle has settled. Its rim will fall no further.');
-    updateHud(true);
-    return;
-  }
-
-  const remove = [];
-  for (const key of cols) {
-    const [x, z] = key.split(',').map(Number);
-    let exposed = false;
-    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      if (!cols.has((x + dx) + ',' + (z + dz))) { exposed = true; break; }
-    }
-    if (exposed) remove.push({ x, z });
-  }
-  if (remove.length < 12) {
-    state.crumbleActive = false;
-    toast('The isle has settled. Its rim will fall no further.');
-    return;
-  }
-
-  const debris = [];
-  let removedCount = 0;
-  for (const col of remove) {
-    for (let y = 0; y < H; y++) {
-      const id = getBlock(col.x, y, col.z);
-      if (id === AIR) continue;
-      if (id === GOLDSTONE || id === BRIDGE || id === SHARD) continue;
-      if (debris.length < 150) debris.push({ x: col.x, y, z: col.z, id });
-      setRaw(col.x, y, col.z, AIR);
-      removedCount++;
-    }
-    markDirty(col.x, col.z);
-  }
-
-  if (removedCount === 0) {
-    state.crumbleActive = false;
-    return;
-  }
-
-  // The ledge falls away in slow chunks.
-  for (const d of debris) {
-    spawnParticle(
-      d.x + 0.5, d.y + 0.5, d.z + 0.5,
-      (Math.random() - 0.5) * 2.2, (Math.random() - 0.3) * 2.5, (Math.random() - 0.5) * 2.2,
-      0.75 + Math.random() * 0.35, 1.4 + Math.random() * 1.6,
-      BLOCK_TINT[d.id] || 0x8d939e, 2.4,
-    );
-  }
-
-  state.crumbleCycles++;
-  player.shake = 0.85;
-  sfx.crumble();
-  toast(`EDGE COLLAPSE ${state.crumbleCycles} — ${removedCount} blocks fall away.`);
-  flushDirty();
-  updateHud(true);
-
-  if (state.crumbleCycles >= 8) {
-    state.crumbleActive = false;
-  }
-}
-
-// ---------------------------------------------------------------- sun bridge + win
-function buildBridge() {
-  bridgeBuilt = true;
-  state.bridgeBuilt = true;
-  bridgeCells = [];
-
-  // Find the isle's current northern rim along the bridge lane. Scan only the
-  // main isle's band of z, never the golden isle that sits further north.
-  let edgeZ = null;
-  const minZ = Math.round(CZ - ISLE_R);
-  for (let x = Math.round(CX) - 1; x <= Math.round(CX) + 1; x++) {
-    for (let z = minZ; z < CZ; z++) {
-      if (columnHasSolid(x, z)) { edgeZ = edgeZ === null ? z : Math.min(edgeZ, z); break; }
-    }
-  }
-  if (edgeZ === null) edgeZ = Math.round(CZ - ISLE_R * 0.6);
-
-  const nearGold = Math.round(GOLD.z + 2);
-  const startZ = edgeZ - 1;
-
-  // The rim is not level, so a fixed deck height would leave the bridge floating
-  // above the isle and unreachable. Start the deck flush with the isle surface at
-  // its near end and climb at most one block per step to the golden crown.
-  const laneX = Math.round(CX);
-  let edgeTop = BRIDGE_Y;
-  for (let z = startZ + 1; z <= startZ + 4; z++) {
-    const top = topSolidAt(laneX, z);
-    if (top >= 0) { edgeTop = top; break; }
-  }
-  let deckY = edgeTop;
-  for (let z = startZ; z >= nearGold; z--) {
-    const t = (startZ - z) / Math.max(1, startZ - nearGold);
-    deckY = Math.min(Math.round(lerp(edgeTop, GOLD.top, t)), deckY + 1);
-    for (let dx = -1; dx <= 1; dx++) {
-      const x = laneX + dx;
-      if (!inBounds(x, deckY, z)) continue;
-      if (getBlock(x, deckY, z) === AIR) {
-        setRaw(x, deckY, z, BRIDGE);
-        bridgeCells.push({ x, y: deckY, z });
-        markDirty(x, z);
-      }
-    }
-  }
-  flushDirty();
-  sfx.bridge();
-  player.shake = 0.4;
-  flashScreen();
-  toast('THE SUN-BRIDGE RISES — cross north to the golden isle.');
-  updateHud(true);
-}
-
-function checkWin() {
-  if (state.mode !== 'play' || player.gravityDir !== -1) return;
-  const dx = player.pos.x - (GOLD.x + 0.5);
-  const dz = player.pos.z - (GOLD.z + 0.5);
-  if (Math.hypot(dx, dz) < GOLD.r + 0.4 && player.pos.y > GOLD.top && player.pos.y < GOLD.top + 3 && player.onGround) {
-    winRun();
-  }
-}
-
-function winRun() {
-  if (state.mode === 'won') return;
-  state.mode = 'won';
-  state.elapsed = state.elapsed;
-  if (!state.bestTime || state.elapsed < state.bestTime) state.bestTime = state.elapsed;
-  try { localStorage.setItem('skyflip-best', String(state.bestTime)); } catch { /* ignore */ }
-  sfx.win();
-  exitPointerLock();
-  showOverlay('won');
-}
-
-function failRun() {
-  if (state.mode !== 'play') return;
-  state.mode = 'failed';
-  sfx.fail();
-  exitPointerLock();
-  showOverlay('failed');
-}
-
-function restartRun() {
-  generateWorld((Math.random() * 1e9) | 0);
-  clearShardSprites();
-  for (const cell of shardCells) addShardSprite(cell);
-  rebuildAllChunks();
-  resetPlayer();
-  state.shards = 0;
-  state.elapsed = 0;
-  state.crumbleTimer = 30;
-  state.crumbleCycles = 0;
-  state.crumbleActive = true;
-  state.bridgeBuilt = false;
-  bridgeBuilt = false;
-  bridgeCells = [];
-  state.inventory = Object.assign({}, START_KIT);
-  state.slot = 0;
-  state.mode = 'play';
-  state.started = true;
-  particles.length = 0;
-  updateHud(true);
-  hideOverlay();
-  requestLock();
-}
-
-// ---------------------------------------------------------------- player reset
-function resetPlayer() {
-  // Spawn toward the south of the isle, facing north toward the golden isle.
-  const spawnZ = Math.floor(CZ + 12);
-  const top = topSolidAt(Math.floor(CX), spawnZ);
-  player.pos.set(CX + 0.5, (top >= 0 ? top + 1 : ISLE_TOP + 1) + player.halfH + 0.02, spawnZ + 0.5);
-  player.vel.set(0, 0, 0);
-  player.gravityDir = -1;
-  player.onGround = false;
-  player.yaw = 0;
-  player.pitch = -0.1;
-  player.flipCooldown = 0;
-  player.shake = 0;
-}
-
-// ---------------------------------------------------------------- HUD and overlays
-const el = {
-  overlay: document.getElementById('overlay'),
-  overlayCard: document.getElementById('overlay-card'),
-  shardPips: document.getElementById('shard-pips'),
-  shardNum: document.getElementById('shard-num'),
-  gravityPill: document.getElementById('gravity-pill'),
-  crumbleTime: document.getElementById('crumble-time'),
-  crumbleBar: document.getElementById('crumble-bar'),
-  crumbleSub: document.getElementById('crumble-sub'),
-  crumbleLabel: document.getElementById('crumble-label'),
-  timerline: document.getElementById('timerline'),
-  toast: document.getElementById('toast'),
-  flash: document.getElementById('flash'),
-};
-
-for (let i = 0; i < MAX_SHARDS; i++) {
-  const pip = document.createElement('span');
-  pip.className = 'pip';
-  el.shardPips.appendChild(pip);
-}
-
-function formatTime(seconds) {
-  const total = Math.max(0, seconds);
-  const m = Math.floor(total / 60);
-  const s = Math.floor(total % 60);
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-function formatTimePrecise(seconds) {
-  const total = Math.max(0, seconds);
-  const m = Math.floor(total / 60);
-  const s = total - m * 60;
-  return `${String(m).padStart(2, '0')}:${s.toFixed(2).padStart(5, '0')}`;
-}
-
-function updateHud(force) {
-  const pips = el.shardPips.children;
-  for (let i = 0; i < pips.length; i++) {
-    pips[i].className = i < state.shards ? 'pip on' : 'pip';
-  }
-  el.shardNum.textContent = `${state.shards} / ${MAX_SHARDS}`;
-  el.gravityPill.textContent = player.gravityDir === 1 ? 'UNDERSIDE' : 'TOPSIDE';
-  el.gravityPill.className = player.gravityDir === 1 ? 'flipped' : '';
-
-  if (state.crumbleActive) {
-    const t = Math.max(0, state.crumbleTimer);
-    el.crumbleLabel.textContent = 'EDGE COLLAPSE';
-    el.crumbleTime.textContent = `0:${String(Math.ceil(t)).padStart(2, '0')}`;
-    el.crumbleTime.className = t <= 8 ? 'urgent' : '';
-    el.crumbleBar.style.width = `${(t / 30) * 100}%`;
-    el.crumbleSub.textContent = state.crumbleCycles === 0 ? 'outer ring falls' : `ring ${state.crumbleCycles} fell · next ring`;
-  } else {
-    el.crumbleLabel.textContent = 'ISLE SETTLED';
-    el.crumbleTime.textContent = '—';
-    el.crumbleTime.className = '';
-    el.crumbleBar.style.width = '0%';
-    el.crumbleSub.textContent = 'no more rings fall';
-  }
-
-  for (let i = 0; i < PALETTE.length; i++) {
-    const id = PALETTE[i];
-    document.getElementById('slot' + i).className = 'slot' + (state.slot === i ? ' sel' : '');
-    document.getElementById('count' + i).textContent = String(state.inventory[id] || 0);
-  }
-  el.timerline.textContent = formatTime(state.elapsed);
-}
-
-function setupPaletteIcons() {
-  for (let i = 0; i < PALETTE.length; i++) {
-    const id = PALETTE[i];
-    const tile = atlasTiles[DEFS[id].tiles.side];
+  function makeAtlas() {
     const c = document.createElement('canvas');
-    c.width = 32; c.height = 32;
+    c.width = c.height = TILE_PX * ATLAS_N;
+    atlasSource = c;
     const g = c.getContext('2d');
     g.imageSmoothingEnabled = false;
-    g.drawImage(tile, 0, 0, 16, 16, 0, 0, 32, 32);
-    document.getElementById('icon' + i).src = c.toDataURL();
-  }
-}
+    const rnd = mulberry32(90210);
 
-let toastHideAt = 0;
-function toast(message) {
-  el.toast.textContent = message;
-  el.toast.classList.add('show');
-  toastHideAt = performance.now() + 2600;
-}
-
-function flashScreen() {
-  el.flash.classList.add('on');
-  setTimeout(() => el.flash.classList.remove('on'), 70);
-}
-
-function showOverlay(kind) {
-  let html = '';
-  if (kind === 'title') {
-    html = `
-      <div class="kicker">A two-sided voxel sandbox</div>
-      <h2>SKYFLIP <span class="thin">ISLE</span></h2>
-      <p class="lede">An isle floats in the dusk, and its rim is breaking away. Gather the <b>eight Sky Shards</b> that grow on its belly — flip gravity to walk the underside — then cross the sun-bridge to the golden isle before the edges are gone.</p>
-      <div class="keygrid">
-        <div><kbd>W A S D</kbd> walk</div>
-        <div><kbd>Mouse</kbd> look</div>
-        <div><kbd>Space</kbd> jump</div>
-        <div><kbd>LMB</kbd> mine block</div>
-        <div><kbd>RMB</kbd> place block</div>
-        <div><kbd>1–4</kbd> pick block</div>
-        <div><kbd>F</kbd> flip gravity</div>
-        <div><kbd>Esc</kbd> pause</div>
-      </div>
-      <button id="btn-go">ENTER THE ISLE</button>
-      <p class="hint">Headphones help. Click the isle to lock the cursor.</p>`;
-  } else if (kind === 'paused') {
-    html = `
-      <div class="kicker">CURSOR RELEASED</div>
-      <h2>PAUSED</h2>
-      <p class="lede">The isle waits. The countdown does not.</p>
-      <div class="statrow">
-        <div class="stat"><div class="v">${state.shards} / ${MAX_SHARDS}</div><div class="k">Shards</div></div>
-        <div class="stat"><div class="v">${formatTime(state.elapsed)}</div><div class="k">Time</div></div>
-        <div class="stat"><div class="v">${state.crumbleActive ? Math.ceil(state.crumbleTimer) + 's' : '—'}</div><div class="k">Next fall</div></div>
-      </div>
-      <button id="btn-go">RESUME</button>
-      <p class="hint">Press Esc again after resuming to release the cursor.</p>`;
-  } else if (kind === 'won') {
-    html = `
-      <div class="kicker win-tag">THE SUN ISLE IS YOURS</div>
-      <h2>ISLE CLAIMED</h2>
-      <p class="lede">You walked both faces of the isle, tore its shards from the dark, and crossed as the rim fell away. The sunstone crown is warm underfoot.</p>
-      <div class="statrow">
-        <div class="stat"><div class="v">${formatTimePrecise(state.elapsed)}</div><div class="k">Your time</div></div>
-        <div class="stat"><div class="v">${state.bestTime ? formatTimePrecise(state.bestTime) : '—'}</div><div class="k">Best</div></div>
-        <div class="stat"><div class="v">${state.shards} / ${MAX_SHARDS}</div><div class="k">Shards</div></div>
-      </div>
-      <button id="btn-restart">FLIP AGAIN</button>
-      <p class="hint">A fresh isle is generated each run.</p>`;
-  } else {
-    html = `
-      <div class="kicker fail-tag">THE SKY KEEPS YOU</div>
-      <h2>SWALLOWED BY THE SKY</h2>
-      <p class="lede">You stepped off the isle and there was nothing to catch you. The shards are still down there.</p>
-      <div class="statrow">
-        <div class="stat"><div class="v">${state.shards} / ${MAX_SHARDS}</div><div class="k">Shards</div></div>
-        <div class="stat"><div class="v">${formatTime(state.elapsed)}</div><div class="k">Time</div></div>
-      </div>
-      <button id="btn-restart">TRY AGAIN</button>
-      <p class="hint">Tip: press F to fall up onto the underside and mine there.</p>`;
-  }
-  el.overlayCard.innerHTML = html;
-  el.overlay.classList.add('show');
-  const go = document.getElementById('btn-go');
-  if (go) go.addEventListener('click', () => (kind === 'title' ? startRun() : resumeRun()));
-  const restart = document.getElementById('btn-restart');
-  if (restart) restart.addEventListener('click', restartRun);
-}
-
-function hideOverlay() {
-  el.overlay.classList.remove('show');
-}
-
-function startRun() {
-  ensureAudio();
-  state.mode = 'play';
-  state.started = true;
-  hideOverlay();
-  document.body.classList.add('playing');
-  requestLock();
-  updateHud(true);
-}
-
-function resumeRun() {
-  ensureAudio();
-  state.mode = 'play';
-  hideOverlay();
-  requestLock();
-}
-
-function pauseRun() {
-  if (state.mode !== 'play') return;
-  state.mode = 'paused';
-  showOverlay('paused');
-}
-
-// ---------------------------------------------------------------- input
-const keys = new Set();
-let ignoreLockLossUntil = 0;
-
-function requestLock() {
-  ignoreLockLossUntil = performance.now() + 700;
-  if (!canvas.requestPointerLock) return;
-  try {
-    const result = canvas.requestPointerLock();
-    if (result && typeof result.catch === 'function') result.catch(() => {});
-  } catch { /* headless or unsupported */ }
-}
-
-function exitPointerLock() {
-  if (document.pointerLockElement && document.exitPointerLock) {
-    try { document.exitPointerLock(); } catch { /* ignore */ }
-  }
-}
-
-window.addEventListener('keydown', (e) => {
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(e.code)) e.preventDefault();
-  if (e.repeat) {
-    keys.add(e.code);
-    return;
-  }
-  keys.add(e.code);
-  if (state.mode === 'play') {
-    if (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3' || e.code === 'Digit4') {
-      state.slot = Number(e.code.slice(5)) - 1;
-      updateHud(true);
-      tone(520 + state.slot * 60, 0.06, 'sine', 0.03);
-    } else if (e.code === 'KeyF') {
-      flipGravity();
+    function tile(index, paint) {
+      const col = index % ATLAS_N, row = (index / ATLAS_N) | 0;
+      g.save();
+      g.translate(col * TILE_PX, row * TILE_PX);
+      g.beginPath(); g.rect(0, 0, TILE_PX, TILE_PX); g.clip();
+      paint(g, TILE_PX);
+      g.restore();
     }
-  }
-  if (e.code === 'Escape' && state.mode === 'play') pauseRun();
-  if (e.code === 'KeyR' && (state.mode === 'won' || state.mode === 'failed')) restartRun();
-  if (e.code === 'Enter' && state.mode === 'title') startRun();
-});
-
-window.addEventListener('keyup', (e) => keys.delete(e.code));
-window.addEventListener('blur', () => keys.clear());
-
-window.addEventListener('mousemove', (e) => {
-  if (state.mode !== 'play') return;
-  const locked = document.pointerLockElement === canvas;
-  if (!locked && !inputOverride) return;
-  const sens = 0.0022;
-  // Rolled 180° on the underside, so horizontal look is mirrored to stay natural.
-  player.yaw -= e.movementX * sens * (player.gravityDir === 1 ? -1 : 1);
-  player.pitch = clamp(player.pitch - e.movementY * sens, -1.48, 1.48);
-});
-
-window.addEventListener('mousedown', (e) => {
-  if (state.mode !== 'play') return;
-  ensureAudio();
-  const locked = document.pointerLockElement === canvas;
-  if (!locked && !inputOverride) {
-    requestLock();
-    return;
-  }
-  if (e.button === 0) mineTarget();
-  else if (e.button === 2) placeSelected();
-});
-
-window.addEventListener('contextmenu', (e) => e.preventDefault());
-
-document.addEventListener('pointerlockchange', () => {
-  if (state.mode !== 'play') return;
-  if (document.pointerLockElement !== canvas && performance.now() > ignoreLockLossUntil) {
-    pauseRun();
-  }
-});
-
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden && state.mode === 'play') pauseRun();
-});
-
-// Mouse-look and clicking without pointer lock, for automated checks only.
-let inputOverride = false;
-
-// ---------------------------------------------------------------- camera
-const camEuler = new THREE.Euler(0, 0, 0, 'YXZ');
-function updateCamera(dt) {
-  const up = -player.gravityDir;
-  const bob = state.mode === 'play' && player.onGround ? Math.sin(player.walkPhase) * 0.035 : 0;
-  player.shake = Math.max(0, player.shake - dt * 1.9);
-  const shake = player.shake * player.shake;
-  camera.position.set(
-    player.pos.x + (Math.random() - 0.5) * shake * 0.3,
-    player.pos.y + up * 0.64 + bob + (Math.random() - 0.5) * shake * 0.3,
-    player.pos.z + (Math.random() - 0.5) * shake * 0.3,
-  );
-  camEuler.set(
-    player.pitch * (player.gravityDir === 1 ? -1 : 1),
-    player.yaw,
-    player.gravityDir === 1 ? Math.PI : 0,
-  );
-  camera.quaternion.setFromEuler(camEuler);
-}
-
-// ---------------------------------------------------------------- main loop
-let lastFrame = performance.now();
-let hudAccum = 0;
-let renderOff = false;
-const frameDurations = [];
-
-function frame(now) {
-  requestAnimationFrame(frame);
-  const frameStart = performance.now();
-  const rawDt = (now - lastFrame) / 1000;
-  lastFrame = now;
-  const dt = clamp(rawDt, 0, 0.05);
-
-  if (state.mode === 'play') {
-    state.elapsed += dt;
-    updatePlayer(dt);
-    if (state.crumbleActive) {
-      state.crumbleTimer -= dt;
-      if (state.crumbleTimer <= 0) {
-        state.crumbleTimer += 30;
-        crumbleEdge();
+    function speck(g, size, colors, count, minS, maxS) {
+      for (let i = 0; i < count; i++) {
+        g.fillStyle = colors[(rnd() * colors.length) | 0];
+        const s = minS + ((rnd() * (maxS - minS + 1)) | 0);
+        g.fillRect((rnd() * (size - s)) | 0, (rnd() * (size - s)) | 0, s, s);
       }
     }
-    checkWin();
 
-    const target = currentTarget();
-    if (target) {
-      highlight.visible = true;
-      highlight.position.set(target.x + 0.5, target.y + 0.5, target.z + 0.5);
-    } else {
-      highlight.visible = false;
+    tile(T.GRASS_TOP, (g, s) => {
+      g.fillStyle = '#4d9330'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#56a136', '#458427', '#60ad3d', '#3a7520', '#6bb845'], 90, 1, 3);
+      speck(g, s, ['#70c04a', '#356a1c'], 16, 2, 4);
+    });
+
+    tile(T.GRASS_SIDE, (g, s) => {
+      g.fillStyle = '#8a5a30'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#96653a', '#7d5029', '#a06f42', '#714723'], 70, 1, 3);
+      // jagged green cap
+      g.fillStyle = '#5cab37';
+      g.fillRect(0, 0, s, 9);
+      for (let x = 0; x < s; x++) {
+        const d = 2 + ((hash2(x, 3, 7) * 4) | 0);
+        g.fillRect(x, 9, 1, d);
+      }
+      g.fillStyle = '#74c946';
+      for (let x = 0; x < s; x += 2) if (rnd() > 0.45) g.fillRect(x, 0, 1, 6);
+      g.fillStyle = '#4f9c2d';
+      for (let x = 1; x < s; x += 3) if (rnd() > 0.5) g.fillRect(x, 8, 1, 2);
+    });
+
+    tile(T.DIRT, (g, s) => {
+      g.fillStyle = '#8a5a30'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#96653a', '#7d5029', '#a3744a', '#6c4420', '#9c6a3d'], 110, 1, 3);
+    });
+
+    tile(T.STONE, (g, s) => {
+      g.fillStyle = '#9ba3ac'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#a7afb8', '#8d959e', '#b3bac2', '#818992', '#949ca5'], 110, 1, 3);
+      // a few blocky cracks
+      g.fillStyle = '#767e87';
+      for (let i = 0; i < 4; i++) {
+        const x = (rnd() * s) | 0, y = (rnd() * s) | 0;
+        g.fillRect(x, y, 5, 1); g.fillRect(x + 3, y + 2, 1, 4);
+      }
+    });
+
+    tile(T.DARKSTONE, (g, s) => {
+      g.fillStyle = '#6c7480'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#767e8a', '#616974', '#818995', '#565d68'], 100, 1, 4);
+    });
+
+    tile(T.PLANKS_TOP, (g, s) => {
+      g.fillStyle = '#c08a4a'; g.fillRect(0, 0, s, s);
+      for (let r = 0; r < 4; r++) {
+        for (let x = 0; x < s; x++) {
+          const t = valueNoise(x * 0.4, r * 3.1, 5);
+          g.fillStyle = t > 0.62 ? '#cf9a58' : t > 0.34 ? '#bb8345' : '#a97339';
+          g.fillRect(x, r * 8, 1, 8);
+        }
+        g.fillStyle = '#8d5c2c'; g.fillRect(0, r * 8, s, 1);
+        g.fillRect(((rnd() * (s - 8)) | 0) + 2, r * 8 + 4, 6, 1);
+      }
+    });
+
+    tile(T.PLANKS_SIDE, (g, s) => {
+      g.fillStyle = '#b9834a'; g.fillRect(0, 0, s, s);
+      for (let y = 0; y < s; y++) {
+        for (let x = 0; x < s; x++) {
+          const t = valueNoise(x * 0.55, y * 0.16, 9);
+          g.fillStyle = t > 0.58 ? '#c68f52' : t > 0.3 ? '#b27c42' : '#9d6b36';
+          g.fillRect(x, y, 1, 1);
+        }
+      }
+      g.fillStyle = '#7f5527';
+      for (let y = 7; y < s; y += 8) g.fillRect(0, y, s, 1);
+      for (let y = 0; y < s; y += 8) {
+        g.fillRect(3 + ((rnd() * 10) | 0), y + 3, 1, 2);
+        g.fillRect(20 + ((rnd() * 8) | 0), y + 4, 1, 2);
+      }
+    });
+
+    tile(T.GOLD, (g, s) => {
+      g.fillStyle = '#f3c33c'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#ffd95c', '#e8b230', '#ffe987', '#d9a225'], 80, 1, 3);
+      for (let i = 0; i < 5; i++) {
+        g.fillStyle = 'rgba(255,250,200,0.85)';
+        g.fillRect((rnd() * (s - 6)) | 0, (rnd() * (s - 6)) | 0, 2, 2);
+      }
+      // brick-like seams so gold reads as crafted blocks
+      g.fillStyle = '#b8860f';
+      g.fillRect(0, 0, s, 1); g.fillRect(0, 15, s, 1); g.fillRect(0, 31, s, 1);
+      g.fillRect(15, 1, 1, 14); g.fillRect(7, 16, 1, 15);
+    });
+
+    tile(T.GOLD_SIDE, (g, s) => {
+      g.fillStyle = '#e0ad2a'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#ffd45e', '#c9991f', '#f7c743'], 90, 1, 3);
+      g.fillStyle = '#b8860f';
+      g.fillRect(0, 0, s, 2); g.fillRect(0, 30, s, 2);
+      g.fillStyle = '#ffeaa0';
+      g.fillRect(4, 5, 3, 2); g.fillRect(20, 12, 4, 2); g.fillRect(11, 22, 3, 2);
+    });
+
+    tile(T.MOSS, (g, s) => {
+      g.fillStyle = '#5aa53a'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#69b846', '#4c9330', '#7ac750', '#3f7d27'], 110, 1, 4);
+    });
+
+    tile(T.LEAF, (g, s) => {
+      g.fillStyle = '#3f9a34'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#4cae3c', '#358a2b', '#5ec04a', '#2c7523', '#6bcb54'], 120, 2, 5);
+      g.fillStyle = 'rgba(20,70,18,0.5)';
+      for (let i = 0; i < 12; i++) g.fillRect((rnd() * s) | 0, (rnd() * s) | 0, 3, 2);
+    });
+
+    tile(T.CLOUD, (g, s) => {
+      g.fillStyle = '#ffffff'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#f4fbff', '#e8f4ff'], 40, 2, 6);
+    });
+
+    tile(T.GLOW, (g, s) => {
+      g.fillStyle = '#ffd25c'; g.fillRect(0, 0, s, s);
+      speck(g, s, ['#ffe07a', '#f7be36', '#ffefae', '#e8ac26'], 70, 1, 4);
+      g.fillStyle = '#fff6cf';
+      g.fillRect(6, 6, 4, 4); g.fillRect(21, 17, 5, 5);
+    });
+
+    const tex = new THREE.CanvasTexture(c);
+    if ('encoding' in tex) tex.encoding = THREE.sRGBEncoding;
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  // =====================================================================
+  //  BLOCK TYPES
+  // =====================================================================
+  const AIR = 0, GRASS = 1, DIRT = 2, STONE = 3, PLANK = 4, GOLD = 5, DARK = 6, GLOWBLOCK = 7, LEAF = 8;
+  const BLOCKS = {
+    [GRASS]: { name: 'Grass', top: T.GRASS_TOP, side: T.GRASS_SIDE, bottom: T.DIRT, mineTime: 0.22 },
+    [DIRT]: { name: 'Dirt', top: T.DIRT, side: T.DIRT, bottom: T.DIRT, mineTime: 0.2 },
+    [STONE]: { name: 'Stone', top: T.STONE, side: T.STONE, bottom: T.STONE, mineTime: 0.36 },
+    [PLANK]: { name: 'Planks', top: T.PLANKS_TOP, side: T.PLANKS_SIDE, bottom: T.PLANKS_TOP, mineTime: 0.26 },
+    [GOLD]: { name: 'Gold', top: T.GOLD, side: T.GOLD_SIDE, bottom: T.GOLD, mineTime: 0.5 },
+    [DARK]: { name: 'Deep Stone', top: T.DARKSTONE, side: T.DARKSTONE, bottom: T.DARKSTONE, mineTime: 0.4 },
+    [GLOWBLOCK]: { name: 'Sunstone', top: T.GLOW, side: T.GOLD_SIDE, bottom: T.GLOW, mineTime: 0.5 },
+    [LEAF]: { name: 'Leaves', top: T.LEAF, side: T.LEAF, bottom: T.LEAF, mineTime: 0.12 }
+  };
+  const HOTBAR = [GRASS, DIRT, STONE, PLANK];
+
+  // =====================================================================
+  //  VOXEL STORAGE — sparse chunks, each column is a Map of local index
+  // =====================================================================
+  const chunkStore = new Map();       // "cx,cz" -> chunk
+  const dirtyChunks = new Set();
+
+  function ck(cx, cz) { return cx + ',' + cz; }
+
+  function ensureChunk(cx, cz) {
+    const key = ck(cx, cz);
+    let ch = chunkStore.get(key);
+    if (!ch) {
+      ch = { cx, cz, key, blocks: new Map(), mesh: null, dirty: true, count: 0 };
+      chunkStore.set(key, ch);
+      dirtyChunks.add(key);
     }
-  } else {
-    highlight.visible = false;
+    return ch;
   }
 
-  // Sparkle the shard beacons and the golden crown.
-  const t = now / 1000;
-  for (const s of shardSprites) {
-    s.position.y = s.userData.baseY + Math.sin(t * 1.6 + s.userData.phase) * 0.14;
-    const pulse = 0.78 + Math.sin(t * 2.4 + s.userData.phase) * 0.16;
-    s.material.opacity = pulse;
-    s.scale.setScalar(2.3 + Math.sin(t * 2.4 + s.userData.phase) * 0.35);
-  }
-  if (goldenBeacon) {
-    goldenBeacon.material.opacity = 0.66 + Math.sin(t * 1.3) * 0.16;
-    goldenBeacon.scale.setScalar(15 + Math.sin(t * 1.3) * 2);
+  function localIndex(lx, lz, ly) { return lx + lz * CS + ly * CS * CS; }
+  function decodeIndex(k) {
+    const lx = k % CS;
+    const lz = ((k / CS) | 0) % CS;
+    const ly = (k / (CS * CS)) | 0;
+    return [lx, lz, ly];
   }
 
-  cloudGroup.children.forEach((c, i) => {
-    c.position.x += Math.sin(t * 0.05 + i) * 0.004 + 0.006;
-    if (c.position.x > CX + 220) c.position.x -= 440;
-  });
-
-  updateParticles(dt);
-  updateCamera(dt);
-  if (!renderOff) renderer.render(scene, camera);
-
-  hudAccum += rawDt;
-  if (hudAccum > 0.1) {
-    hudAccum = 0;
-    if (state.mode === 'play' || state.mode === 'paused') updateHud();
+  function getBlock(x, y, z) {
+    if (y < YMIN || y >= YMIN + LY) return AIR;
+    const cx = Math.floor(x / CS), cz = Math.floor(z / CS);
+    const ch = chunkStore.get(ck(cx, cz));
+    if (!ch) return AIR;
+    const lx = x - cx * CS, lz = z - cz * CS, ly = y - YMIN;
+    return ch.blocks.get(localIndex(lx, lz, ly)) || AIR;
   }
-  if (toastHideAt && now > toastHideAt) {
-    el.toast.classList.remove('show');
-    toastHideAt = 0;
-  }
-  frameDurations.push(performance.now() - frameStart);
-  if (frameDurations.length > 40) frameDurations.shift();
-}
 
-// ---------------------------------------------------------------- boot
-function boot() {
-  const params = new URLSearchParams(window.location.search);
-  const seedParam = Number.parseInt(params.get('seed') || '', 10);
-  const seed = Number.isFinite(seedParam) ? seedParam : 1337 + ((Math.random() * 100000) | 0);
-  if (window.__skyflipSeed !== undefined) {
-    generateWorld(window.__skyflipSeed);
-  } else {
-    generateWorld(seed);
+  function isSolid(x, y, z) { return getBlock(x, y, z) !== AIR; }
+
+  function setBlock(x, y, z, id, silent) {
+    if (y < YMIN || y >= YMIN + LY) return;
+    const cx = Math.floor(x / CS), cz = Math.floor(z / CS);
+    const lx = x - cx * CS, lz = z - cz * CS, ly = y - YMIN;
+    const idx = localIndex(lx, lz, ly);
+    let ch = chunkStore.get(ck(cx, cz));
+    if (!ch) {
+      if (id === AIR) return;
+      ch = ensureChunk(cx, cz);
+    }
+    const had = ch.blocks.get(idx) || AIR;
+    if (had === id) return;
+    if (id === AIR) ch.blocks.delete(idx); else ch.blocks.set(idx, id);
+    ch.count += (id === AIR ? -1 : (had === AIR ? 1 : 0));
+    ch.dirty = true;
+    dirtyChunks.add(ch.key);
+    if (!silent) {
+      // neighbouring chunks need a rebuild when we touch a border face
+      if (lx === 0) markDirty(cx - 1, cz);
+      if (lx === CS - 1) markDirty(cx + 1, cz);
+      if (lz === 0) markDirty(cx, cz - 1);
+      if (lz === CS - 1) markDirty(cx, cz + 1);
+    }
   }
-  clearShardSprites();
-  for (const cell of shardCells) addShardSprite(cell);
-  rebuildAllChunks();
-  setupPaletteIcons();
-  resetPlayer();
-  try {
-    const best = Number.parseFloat(localStorage.getItem('skyflip-best') || '0');
-    if (best > 0) state.bestTime = best;
-  } catch { /* ignore */ }
-  updateHud(true);
-  showOverlay('title');
+  function markDirty(cx, cz) {
+    const ch = chunkStore.get(ck(cx, cz));
+    if (ch) { ch.dirty = true; dirtyChunks.add(ch.key); }
+  }
+
+  // =====================================================================
+  //  RENDERER / SCENE / SKY
+  // =====================================================================
+  let renderer, scene, camera, atlasTex, blockMaterial;
+  const SHADOW_RANGE = 78;
+
+  function initRenderer() {
+    renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    if ('outputEncoding' in renderer) renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.setClearColor(0xcdeaff, 1);
+    canvasHost.appendChild(renderer.domElement);
+
+    scene = new THREE.Scene();
+    scene.fog = new THREE.Fog(0xd6efff, 150, 420);
+
+    camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.08, 1200);
+
+    atlasTex = makeAtlas();
+    blockMaterial = new THREE.MeshLambertMaterial({
+      map: atlasTex,
+      vertexColors: true
+    });
+  }
+
+  let skyDome, sunSprite, sunLight, hemiLight;
+
+  function initSky() {
+    const uniforms = {
+      topColor: { value: new THREE.Color(0x3a8fdd) },
+      midColor: { value: new THREE.Color(0x92d3ff) },
+      bottomColor: { value: new THREE.Color(0xe8f7ff) },
+      sunDir: { value: new THREE.Vector3(0.55, 0.62, -0.55).normalize() },
+      sunColor: { value: new THREE.Color(0xfff3c4) }
+    };
+    const skyMat = new THREE.ShaderMaterial({
+      uniforms,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform vec3 topColor; uniform vec3 midColor; uniform vec3 bottomColor;
+        uniform vec3 sunDir; uniform vec3 sunColor;
+        varying vec3 vDir;
+        void main() {
+          vec3 d = normalize(vDir);
+          float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+          vec3 col = mix(bottomColor, midColor, smoothstep(0.30, 0.56, h));
+          col = mix(col, topColor, smoothstep(0.55, 0.95, h));
+          float s = max(dot(d, normalize(sunDir)), 0.0);
+          col += sunColor * (pow(s, 220.0) * 1.4 + pow(s, 12.0) * 0.20);
+          gl_FragColor = vec4(col, 1.0);
+        }`
+    });
+    skyDome = new THREE.Mesh(new THREE.SphereGeometry(700, 32, 20), skyMat);
+    skyDome.frustumCulled = false;
+    scene.add(skyDome);
+
+    // billboard sun with a soft halo drawn on canvas
+    const sc = document.createElement('canvas');
+    sc.width = sc.height = 128;
+    const sg = sc.getContext('2d');
+    const grad = sg.createRadialGradient(64, 64, 4, 64, 64, 64);
+    grad.addColorStop(0, 'rgba(255,255,240,1)');
+    grad.addColorStop(0.22, 'rgba(255,246,190,0.95)');
+    grad.addColorStop(0.5, 'rgba(255,228,130,0.35)');
+    grad.addColorStop(1, 'rgba(255,220,120,0)');
+    sg.fillStyle = grad;
+    sg.fillRect(0, 0, 128, 128);
+    const sunTex = new THREE.CanvasTexture(sc);
+    sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: sunTex, transparent: true, depthWrite: false, depthTest: false, fog: false,
+      blending: THREE.AdditiveBlending
+    }));
+    sunSprite.scale.set(150, 150, 1);
+    sunSprite.position.set(230, 300, -260);
+    sunSprite.renderOrder = -1;
+    scene.add(sunSprite);
+  }
+
+  function initLights() {
+    hemiLight = new THREE.HemisphereLight(0xbfe4ff, 0x8a9a6a, 0.52);
+    scene.add(hemiLight);
+
+    sunLight = new THREE.DirectionalLight(0xfff4d8, 0.98);
+    sunLight.position.set(46, 82, 28);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(2048, 2048);
+    const cam = sunLight.shadow.camera;
+    cam.left = -SHADOW_RANGE; cam.right = SHADOW_RANGE;
+    cam.top = SHADOW_RANGE; cam.bottom = -SHADOW_RANGE;
+    cam.near = 1; cam.far = 280;
+    sunLight.shadow.bias = -0.0009;
+    sunLight.shadow.normalBias = 0.035;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    // cool bounce light from the cloud sea below keeps the underside readable
+    const bounce = new THREE.DirectionalLight(0xcfe8ff, 0.42);
+    bounce.position.set(-30, -60, 18);
+    scene.add(bounce);
+    scene.add(bounce.target);
+  }
+
+  // =====================================================================
+  //  CHUNK MESHING — one merged geometry per chunk, baked face light + AO
+  // =====================================================================
+  const FACES = [
+    { n: [1, 0, 0], a: [0, 0, -1], b: [0, 1, 0], v: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], shade: 0.82, key: 'side' },
+    { n: [-1, 0, 0], a: [0, 0, 1], b: [0, 1, 0], v: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], shade: 0.74, key: 'side' },
+    { n: [0, 1, 0], a: [1, 0, 0], b: [0, 0, -1], v: [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]], shade: 1.0, key: 'top' },
+    { n: [0, -1, 0], a: [1, 0, 0], b: [0, 0, 1], v: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], shade: 0.52, key: 'bottom' },
+    { n: [0, 0, 1], a: [1, 0, 0], b: [0, 1, 0], v: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], shade: 0.9, key: 'side' },
+    { n: [0, 0, -1], a: [-1, 0, 0], b: [0, 1, 0], v: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], shade: 0.66, key: 'side' }
+  ];
+  const UV_ORDER = [[0, 0], [1, 0], [1, 1], [0, 1]];
+  const AO_SIGNS = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  const AO_LEVEL = [0.58, 0.75, 0.89, 1.0];
+  const QUAD_TRI = [0, 1, 2, 0, 2, 3];
+
+  function tileUV(tileIndex, u, v) {
+    const col = tileIndex % ATLAS_N, row = (tileIndex / ATLAS_N) | 0;
+    const pad = 0.5 / (TILE_PX * ATLAS_N);
+    const u0 = col / ATLAS_N + pad, u1 = (col + 1) / ATLAS_N - pad;
+    const v1 = 1 - row / ATLAS_N - pad, v0 = 1 - (row + 1) / ATLAS_N + pad;
+    return [lerp(u0, u1, u), lerp(v0, v1, v)];
+  }
+
+  function buildChunkGeometry(ch) {
+    const pos = [], nor = [], uvs = [], cols = [];
+    const baseX = ch.cx * CS, baseZ = ch.cz * CS;
+
+    ch.blocks.forEach((id, key) => {
+      const def = BLOCKS[id];
+      if (!def) return;
+      const [lx, lz, ly] = decodeIndex(key);
+      const wx = baseX + lx, wy = YMIN + ly, wz = baseZ + lz;
+
+      for (let f = 0; f < 6; f++) {
+        const face = FACES[f];
+        const nx = wx + face.n[0], ny = wy + face.n[1], nz = wz + face.n[2];
+        if (isSolid(nx, ny, nz)) continue;
+        const tile = def[face.key];
+
+        // two triangles per quad: (v0 v1 v2) (v0 v2 v3)
+        for (let k = 0; k < 6; k++) {
+          const vi = QUAD_TRI[k];
+          const vtx = face.v[vi];
+          pos.push(wx + vtx[0], wy + vtx[1], wz + vtx[2]);
+          nor.push(face.n[0], face.n[1], face.n[2]);
+
+          const [u, v] = UV_ORDER[vi];
+          const [tu, tv] = tileUV(tile, u, v);
+          uvs.push(tu, tv);
+
+          // ambient occlusion from the three blocks hugging this corner
+          const sa = AO_SIGNS[vi][0], sb = AO_SIGNS[vi][1];
+          const s1 = isSolid(wx + face.n[0] + face.a[0] * sa, wy + face.n[1] + face.a[1] * sa, wz + face.n[2] + face.a[2] * sa) ? 1 : 0;
+          const s2 = isSolid(wx + face.n[0] + face.b[0] * sb, wy + face.n[1] + face.b[1] * sb, wz + face.n[2] + face.b[2] * sb) ? 1 : 0;
+          const cr = isSolid(
+            wx + face.n[0] + face.a[0] * sa + face.b[0] * sb,
+            wy + face.n[1] + face.a[1] * sa + face.b[1] * sb,
+            wz + face.n[2] + face.a[2] * sa + face.b[2] * sb
+          ) ? 1 : 0;
+          const ao = (s1 && s2) ? 0 : 3 - (s1 + s2 + cr);
+          const light = face.shade * AO_LEVEL[ao];
+          cols.push(light, light, light);
+        }
+      }
+    });
+
+    if (!pos.length) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+    geo.computeBoundingSphere();
+    geo.computeBoundingBox();
+    return geo;
+  }
+
+  function rebuildChunk(ch) {
+    const geo = buildChunkGeometry(ch);
+    if (ch.mesh) {
+      scene.remove(ch.mesh);
+      ch.mesh.geometry.dispose();
+      ch.mesh = null;
+    }
+    if (geo) {
+      const mesh = new THREE.Mesh(geo, blockMaterial);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.position.set(0, 0, 0);
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+      scene.add(mesh);
+      ch.mesh = mesh;
+    }
+    ch.dirty = false;
+  }
+
+  function flushDirtyChunks() {
+    if (!dirtyChunks.size) return;
+    const keys = Array.from(dirtyChunks);
+    dirtyChunks.clear();
+    for (const k of keys) {
+      const ch = chunkStore.get(k);
+      if (ch && ch.dirty) rebuildChunk(ch);
+    }
+  }
+
+  // Rebuild every chunk touching a world-space box (used after worldgen edits).
+  function rebuildAll() {
+    chunkStore.forEach((ch) => { ch.dirty = true; dirtyChunks.add(ch.key); });
+    flushDirtyChunks();
+  }
+
+  // =====================================================================
+  //  WORLD GENERATION — island, caves, golden isle
+  // =====================================================================
+  const BASE_TOP = 11;
+
+  // Superellipse distance: gives a chunky rounded-square footprint.
+  function isleDistance(x, z) {
+    const ax = Math.abs(x + 0.5), az = Math.abs(z + 0.5);
+    return Math.pow(Math.pow(ax, 4) + Math.pow(az, 4), 0.25);
+  }
+
+  function topHeight(x, z) {
+    const d = isleDistance(x, z);
+    if (d > HALF) return null;
+    let h = (fbm(x, z, 3) - 0.5) * 6.0 + (valueNoise(x * 0.55, z * 0.55, 91) - 0.5) * 1.6;
+    // keep a gentle spawn meadow in the middle
+    const ds = Math.hypot(x + 0.5, z + 0.5);
+    if (ds < 9) h = lerp(h, -0.4, (1 - ds / 9) * 0.7);
+    // flatten the north dock so the golden bridge lands cleanly
+    if (z < -17 && Math.abs(x) < 5) h = lerp(h, 0, clamp((Math.abs(x) < 4 ? 1 : 0.6) * (z < -19 ? 1 : 0.6), 0, 1));
+    // slightly raised, crunchy rim
+    const rim = clamp((d - (HALF - 3)) / 3, 0, 1);
+    h += rim * 0.9;
+    return BASE_TOP + Math.round(h);
+  }
+
+  function islandDepth(x, z, top) {
+    const d = isleDistance(x, z);
+    const t = Math.sqrt(Math.max(0, 1 - Math.pow(clamp(d / (HALF - 0.5), 0, 1), 2.1)));
+    return Math.max(2, Math.round(t * 15 + 1));
+  }
+
+  // Cave pockets. Each one hosts exactly one Sky Shard.
+  const CAVE_SPOTS = [
+    { x: -13, y: 2, z: 7, r: 4.6 },
+    { x: 12, y: 3, z: 9, r: 4.4 },
+    { x: 7, y: -1, z: -12, r: 5.0 },
+    { x: -9, y: 0, z: -13, r: 4.3 },
+    { x: 0, y: -4, z: 1, r: 5.6 },
+    { x: -17, y: 4, z: -4, r: 3.9 },
+    { x: 16, y: 0, z: -4, r: 4.1 },
+    { x: 2, y: 5, z: 15, r: 4.0 }
+  ];
+  // extra decorative pockets (no shard)
+  const EXTRA_CAVES = [
+    { x: -4, y: 6, z: -8, r: 3.2 },
+    { x: 18, y: 6, z: 4, r: 3.0 },
+    { x: -18, y: 7, z: 13, r: 2.8 },
+    { x: 6, y: 7, z: 18, r: 2.9 }
+  ];
+
+  const shardSpawns = [];
+  let spawnPoint = new THREE.Vector3(0, 20, 0);
+
+  function carveSphere(cx, cy, cz, r, seed) {
+    const ri = Math.ceil(r + 1);
+    for (let x = Math.floor(cx - ri); x <= cx + ri; x++) {
+      for (let y = Math.floor(cy - ri); y <= cy + ri; y++) {
+        for (let z = Math.floor(cz - ri); z <= cz + ri; z++) {
+          const dx = (x + 0.5 - cx), dy = (y + 0.5 - cy) * 1.25, dz = (z + 0.5 - cz);
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          const wobble = 0.78 + 0.42 * valueNoise(x * 0.42, z * 0.42 + y * 0.31, seed);
+          if (dist < r * wobble) setBlock(x, y, z, AIR, true);
+        }
+      }
+    }
+  }
+
+  function carveTunnel(a, b, r, seed) {
+    const steps = Math.ceil(a.distanceTo(b) * 2);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = lerp(a.x, b.x, t) + Math.sin(t * 9 + seed) * 1.1;
+      const y = lerp(a.y, b.y, t) + Math.cos(t * 7 + seed) * 0.8;
+      const z = lerp(a.z, b.z, t) + Math.sin(t * 5 + seed * 2) * 1.1;
+      carveSphere(x, y, z, r, seed + i);
+    }
+  }
+
+  function generateIsland() {
+    // ---- solid body
+    for (let x = -HALF; x < HALF; x++) {
+      for (let z = -HALF; z < HALF; z++) {
+        const top = topHeight(x, z);
+        if (top === null) continue;
+        const depth = islandDepth(x, z, top);
+        const bottom = top - depth;
+        for (let y = bottom; y <= top; y++) {
+          let id;
+          if (y === top) id = GRASS;
+          else if (y > top - 3) id = DIRT;
+          else if (y < bottom + 2) id = DARK;
+          else id = STONE;
+          // a sprinkle of dark deep stone for colour variation
+          if (id === STONE && y < top - 8 && hash2(x, z * 7 + y, 4) > 0.82) id = DARK;
+          setBlock(x, y, z, id, true);
+        }
+      }
+    }
+
+    // ---- cave network
+    const seeds = [17, 29, 41, 53, 67, 71, 83, 97, 101, 113, 127, 139];
+    CAVE_SPOTS.forEach((c, i) => carveSphere(c.x, c.y, c.z, c.r, seeds[i % seeds.length]));
+    EXTRA_CAVES.forEach((c, i) => carveSphere(c.x, c.y, c.z, c.r, seeds[(i + 4) % seeds.length]));
+
+    // connect adjacent caverns with worm tunnels
+    const all = CAVE_SPOTS.concat(EXTRA_CAVES);
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i], b = all[(i + 1) % all.length];
+      carveTunnel(
+        new THREE.Vector3(a.x, a.y, a.z),
+        new THREE.Vector3(b.x, b.y, b.z),
+        2.0 + (i % 3) * 0.35,
+        seeds[(i + 6) % seeds.length]
+      );
+    }
+
+    // ---- shard anchors: find a cave floor near each primary pocket
+    CAVE_SPOTS.forEach((c, i) => {
+      let best = null;
+      for (let y = c.y + 4; y >= c.y - c.r - 2; y--) {
+        for (let attempt = 0; attempt < 24; attempt++) {
+          const ox = Math.round((hash2(i, attempt, 51) - 0.5) * (c.r * 1.1));
+          const oz = Math.round((hash2(attempt, i, 77) - 0.5) * (c.r * 1.1));
+          const x = c.x + ox, z = c.z + oz;
+          if (isSolid(x, y, z) || isSolid(x, y + 1, z) || isSolid(x, y + 2, z)) continue;
+          if (!isSolid(x, y - 1, z)) continue;
+          if (isSolid(x + 1, y + 1, z) && isSolid(x - 1, y + 1, z) && isSolid(x, y + 1, z + 1) && isSolid(x, y + 1, z - 1)) continue;
+          best = new THREE.Vector3(x + 0.5, y + 0.35, z + 0.5);
+          break;
+        }
+        if (best) break;
+      }
+      if (!best) best = new THREE.Vector3(c.x + 0.5, c.y + 1, c.z + 0.5);
+      shardSpawns.push(best);
+    });
+
+    // ---- scattered trees + boulders keep the crown cheerful
+    const treeSpots = [
+      [-8, -4], [10, -8], [-14, 11], [14, 3], [-5, 14],
+      [18, -12], [-19, -7], [6, -15], [-11, 4], [9, 12], [-16, -14], [17, 14]
+    ];
+    treeSpots.forEach(([tx, tz], i) => plantTree(tx, tz, i));
+
+    const rockSpots = [[-3, -10], [13, -16], [-12, 17], [19, 6], [-20, 3]];
+    rockSpots.forEach(([rx, rz], i) => {
+      const top = topHeight(rx, rz);
+      if (top === null) return;
+      const n = 2 + ((hash2(rx, rz, 31) * 3) | 0);
+      for (let k = 0; k < n; k++) {
+        const ox = Math.round((hash2(k, i, 17) - 0.5) * 3);
+        const oz = Math.round((hash2(i, k, 23) - 0.5) * 3);
+        const t2 = topHeight(rx + ox, rz + oz);
+        if (t2 === null) continue;
+        setBlock(rx + ox, t2 + 1, rz + oz, k === 0 ? DARK : STONE, true);
+        if (k === 0) setBlock(rx + ox, t2 + 2, rz + oz, STONE, true);
+      }
+    });
+
+    // ---- spawn / camera start
+    const sx = 0, sz = 4;
+    const st = topHeight(sx, sz) || BASE_TOP;
+    spawnPoint.set(sx + 0.5, st + 1.9, sz + 0.5);
+  }
+
+  function plantTree(x, z, seed) {
+    const top = topHeight(x, z);
+    if (top === null) return;
+    if (z < -16 && Math.abs(x) < 6) return; // keep the dock clear
+    const trunkH = 3 + ((hash2(x, z, seed + 5) * 3) | 0);
+    for (let i = 1; i <= trunkH; i++) setBlock(x, top + i, z, PLANK, true);
+    const cy = top + trunkH;
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        for (let dy = -1; dy <= 2; dy++) {
+          const r = Math.abs(dx) + Math.abs(dz) + Math.abs(dy) * 1.6;
+          if (r > 3.5) continue;
+          if (dx === 0 && dz === 0 && dy <= 0) continue;
+          if (r > 2.6 && dy <= -1) continue;
+          if (getBlock(x + dx, cy + dy, z + dz) !== AIR) continue;
+          setBlock(x + dx, cy + dy, z + dz, LEAF, true);
+        }
+      }
+    }
+    setBlock(x, cy + 1, z, LEAF, true);
+  }
+
+  // ---- the distant golden isle + its little spire
+  function generateGoldenIsle() {
+    const size = 13;
+    for (let x = -size; x < size; x++) {
+      for (let z = -size; z < size; z++) {
+        const ax = Math.abs(x + 0.5), az = Math.abs(z + 0.5);
+        const d = Math.pow(Math.pow(ax, 4) + Math.pow(az, 4), 0.25);
+        if (d > size - 0.4) continue;
+        const wz = GOLD_Z + z;
+        const h = (fbm(x * 1.4, z * 1.4, 61) - 0.5) * 2.4;
+        const top = BASE_TOP + Math.round(h * (d / size));
+        const depth = Math.round(10 * Math.sqrt(Math.max(0, 1 - Math.pow(d / size, 2))));
+        for (let y = top - Math.max(1, depth); y <= top; y++) {
+          let id = GOLD;
+          if (y < top - 4) id = (y % 4 === 0) ? GLOWBLOCK : GOLD;
+          else if (y < top) id = GOLD;
+          else id = GOLD;
+          if (y === top && hash2(x, z, 13) > 0.88) id = GLOWBLOCK;
+          setBlock(x, y, wz, id, true);
+        }
+      }
+    }
+    // spire at the centre — a landmark visible from the main isle
+    for (let y = BASE_TOP + 1; y <= BASE_TOP + 9; y++) {
+      const r = y > BASE_TOP + 7 ? 1 : 2;
+      for (let x = -r; x <= r; x++) for (let z = -r; z <= r; z++) {
+        if (Math.abs(x) === r && Math.abs(z) === r && r > 1) continue;
+        setBlock(x, y, GOLD_Z + z, GLOWBLOCK, true);
+      }
+    }
+    for (let y = BASE_TOP + 10; y <= BASE_TOP + 11; y++) setBlock(0, y, GOLD_Z, GLOWBLOCK, true);
+  }
+
+  // =====================================================================
+  //  CLOUDS — instanced puffs drifting below the isle
+  // =====================================================================
+  let clouds = null;
+  const cloudPuffs = [];
+  const CLOUD_COUNT = 400;
+
+    function initClouds() {
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mat = new THREE.MeshLambertMaterial({ color: 0xeef7ff, emissive: 0x6f96b4, emissiveIntensity: 0.3, fog: true });
+    const mesh = new THREE.InstancedMesh(geo, mat, CLOUD_COUNT);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+
+    const rnd = mulberry32(2468);
+    const CELL = 5.2;
+
+    // chunky voxel clouds: a random walk over a coarse grid, then boxes on it
+    function addCloud(cx, cy, cz, steps, seed) {
+      const cells = new Map();
+      let gx = 0, gy = 0, gz = 0;
+      cells.set('0,0,0', true);
+      for (let s = 0; s < steps; s++) {
+        const dir = (rnd() * 3) | 0;
+        const sign = rnd() > 0.5 ? 1 : -1;
+        if (dir === 0) gx += sign;
+        else if (dir === 1) gz += sign;
+        else if (rnd() > 0.65) gy += 1;
+        if (Math.abs(gx) + Math.abs(gz) > 5) { gx = 0; gz = 0; }
+        cells.set(gx + ',' + gy + ',' + gz, true);
+      }
+      const drift = 0.3 + rnd() * 0.45;
+      cells.forEach((_, key) => {
+        const [x, y, z] = key.split(',').map(Number);
+        if (cloudPuffs.length >= CLOUD_COUNT) return;
+        cloudPuffs.push({
+          x: cx + x * CELL,
+          y: cy + y * CELL * 0.75,
+          z: cz + z * CELL,
+          sx: CELL * (1.05 + rnd() * 0.35),
+          sy: CELL * (1.1 + rnd() * 0.6),
+          sz: CELL * (1.0 + rnd() * 0.35),
+          rot: 0,
+          drift
+        });
+      });
+    }
+
+    for (let c = 0; c < 20; c++) {
+      const angle = (c / 20) * Math.PI * 2 + rnd() * 0.5;
+      const radius = 60 + rnd() * 180;
+      addCloud(
+        Math.cos(angle) * radius,
+        -30 + rnd() * 22,
+        Math.sin(angle) * radius - 40,
+        7 + ((rnd() * 6) | 0), c
+      );
+    }
+    // cloud sea directly under the isle so the flipped view has depth
+    for (let c = 0; c < 9; c++) {
+      const a = (c / 9) * Math.PI * 2 + 0.4;
+      const r = 34 + rnd() * 58;
+      addCloud(Math.cos(a) * r, -58 + rnd() * 7, Math.sin(a) * r - 14, 8 + ((rnd() * 5) | 0), c + 40);
+    }
+    while (cloudPuffs.length > CLOUD_COUNT) cloudPuffs.pop();
+    mesh.count = cloudPuffs.length;
+    clouds = { mesh, dummy: new THREE.Object3D() };
+    updateCloudMatrices(0);
+  }
+
+  function updateCloudMatrices(dt) {
+    if (!clouds) return;
+    const d = clouds.dummy;
+    for (let i = 0; i < cloudPuffs.length; i++) {
+      const p = cloudPuffs[i];
+      if (dt) {
+        p.x += p.drift * dt * 1.4;
+        if (p.x > 300) p.x -= 600;
+      }
+      d.position.set(p.x, p.y, p.z);
+      d.scale.set(p.sx, p.sy, p.sz);
+      d.rotation.set(0, p.rot, 0);
+      d.updateMatrix();
+      clouds.mesh.setMatrixAt(i, d.matrix);
+    }
+    clouds.mesh.instanceMatrix.needsUpdate = true;
+  }
+  // =====================================================================
+  //  PLAYER — first person controller with flippable gravity
+  // =====================================================================
+  const player = {
+    pos: new THREE.Vector3(0, 22, 0),
+    vel: new THREE.Vector3(),
+    yaw: 0.35,
+    pitch: -0.16,
+    roll: 0,
+    flipped: false,
+    onGround: false,
+    radius: 0.34,
+    half: 0.9,
+    eye: 0.72,
+    walkSpeed: 4.7,
+    sprintSpeed: 7.3,
+    jumpSpeed: 8.6,
+    coyote: 0,
+    jumpBuffer: 0
+  };
+  const keys = Object.create(null);
+  const game = {
+    state: 'menu',        // menu | playing | paused | won
+    startedAt: 0,
+    elapsed: 0,
+    shards: 0,
+    selected: 0,
+    nextCollapseAt: 0,
+    collapses: 0,
+    bridgesBuilt: false
+  };
+
+  function gravitySign() { return player.flipped ? -1 : 1; }
+
+  // ---------------------------------------------------------------- input
+  function initInput() {
+    window.addEventListener('keydown', (e) => {
+      if (e.repeat) { keys[e.code] = true; return; }
+      keys[e.code] = true;
+      if (e.code === 'KeyF' && game.state === 'playing') { e.preventDefault(); toggleGravity(); }
+      if (e.code === 'KeyE' && game.state === 'playing') { e.preventDefault(); placeSelectedBlock(); }
+      if (e.code === 'Space') { e.preventDefault(); player.jumpBuffer = 0.16; }
+      if (/^Digit[1-4]$/.test(e.code)) selectSlot(parseInt(e.code.slice(5), 10) - 1);
+      if (e.code === 'KeyP' && game.state === 'playing') pauseGame();
+    });
+    window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+    window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+    document.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      if (game.state !== 'playing') return;
+      const s = 0.0023;
+      player.yaw -= e.movementX * s;
+      player.pitch -= e.movementY * s;
+      player.pitch = clamp(player.pitch, -1.5, 1.5);
+    });
+
+    renderer.domElement.addEventListener('mousedown', (e) => {
+      if (game.state === 'playing' && document.pointerLockElement === renderer.domElement) {
+        if (e.button === 0) mineLookedAtBlock();
+        else if (e.button === 2) placeSelectedBlock();
+      }
+      if (e.button === 0 && (game.state === 'menu' || game.state === 'paused')) {
+        // handled by the buttons; nothing to do here
+      }
+    });
+    renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement !== renderer.domElement && game.state === 'playing') {
+        pauseGame();
+      }
+    });
+
+    $('startBtn').addEventListener('click', () => startGame());
+    $('resumeBtn').addEventListener('click', () => resumeGame());
+    $('againBtn').addEventListener('click', () => { window.location.reload(); });
+  }
+
+  function requestLock() {
+    const el = renderer.domElement;
+    if (el.requestPointerLock) el.requestPointerLock();
+  }
+
+  // ---------------------------------------------------------------- audio
+  let audioCtx = null, masterGain = null;
+  function ensureAudio() {
+    if (audioCtx) return audioCtx;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    audioCtx = new AC();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.32;
+    masterGain.connect(audioCtx.destination);
+    return audioCtx;
+  }
+
+  function tone(freq, dur, type, vol, slideTo, delay) {
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const t0 = ctx.currentTime + (delay || 0);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type || 'square';
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol || 0.15, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g); g.connect(masterGain);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.03);
+  }
+
+  function sfx(kind) {
+    switch (kind) {
+      case 'mine':
+        tone(190, 0.1, 'square', 0.16, 95);
+        tone(420, 0.05, 'triangle', 0.08, 200);
+        break;
+      case 'place':
+        tone(280, 0.08, 'triangle', 0.15, 420);
+        break;
+      case 'shard':
+        tone(660, 0.12, 'sine', 0.22, 880);
+        tone(990, 0.16, 'sine', 0.16, 1320, 0.07);
+        tone(1480, 0.22, 'sine', 0.1, 1760, 0.15);
+        break;
+      case 'flip':
+        tone(520, 0.18, 'sine', 0.18, 240);
+        tone(240, 0.22, 'triangle', 0.1, 620, 0.06);
+        break;
+      case 'collapse':
+        tone(120, 0.5, 'sawtooth', 0.16, 48);
+        tone(70, 0.7, 'triangle', 0.12, 34, 0.1);
+        break;
+      case 'win':
+        [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.5, 'sine', 0.2, f, i * 0.12));
+        [261, 392].forEach((f, i) => tone(f, 1.2, 'triangle', 0.12, f, 0.5 + i * 0.05));
+        break;
+      case 'bridge':
+        tone(392, 0.3, 'triangle', 0.12, 523);
+        tone(784, 0.4, 'sine', 0.1, 1046, 0.1);
+        break;
+    }
+  }
+
+  // ------------------------------------------------------------- particles
+  // Pooled cubes with a shared material per colour: cheap, and unlike
+  // InstancedMesh.instanceColor this path tints reliably in every build.
+  const MAX_PARTICLES = 200;
+  const particles = [];
+  const particleMats = new Map();
+  let particleGeo = null;
+  const BLOCK_COLORS = {
+    [GRASS]: 0x63b83c, [DIRT]: 0x8a5a30, [STONE]: 0x9ba3ac,
+    [PLANK]: 0xb9834a, [GOLD]: 0xf3c33c, [DARK]: 0x6c7480, [GLOWBLOCK]: 0xffe987,
+    [LEAF]: 0x4cae3c
+  };
+
+  function particleMaterial(colorHex) {
+    let mat = particleMats.get(colorHex);
+    if (!mat) {
+      mat = new THREE.MeshBasicMaterial({ color: colorHex, fog: true });
+      particleMats.set(colorHex, mat);
+    }
+    return mat;
+  }
+
+  function initParticles() {
+    particleGeo = new THREE.BoxGeometry(1, 1, 1);
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const mesh = new THREE.Mesh(particleGeo, particleMaterial(0xffffff));
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      particles.push({
+        alive: false, mesh,
+        pos: new THREE.Vector3(), vel: new THREE.Vector3(),
+        life: 0, maxLife: 1, size: 0.2, gravity: 1
+      });
+    }
+  }
+
+  function emitParticles(x, y, z, colorHex, count, speed, size, life, gravityScale) {
+    let spawned = 0;
+    for (let i = 0; i < particles.length && spawned < count; i++) {
+      const p = particles[i];
+      if (p.alive) continue;
+      p.alive = true;
+      p.mesh.material = particleMaterial(colorHex);
+      p.mesh.visible = true;
+      p.pos.set(x + (Math.random() - 0.5) * 0.7, y + (Math.random() - 0.5) * 0.7, z + (Math.random() - 0.5) * 0.7);
+      p.vel.set((Math.random() - 0.5) * speed, Math.random() * speed * 0.85 + 0.6, (Math.random() - 0.5) * speed);
+      p.maxLife = life * (0.7 + Math.random() * 0.6);
+      p.life = p.maxLife;
+      p.size = size * (0.7 + Math.random() * 0.7);
+      p.gravity = gravityScale;
+      spawned++;
+    }
+  }
+
+  function updateParticles(dt) {
+    const g = gravitySign();
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      if (!p.alive) continue;
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.alive = false;
+        p.mesh.visible = false;
+        continue;
+      }
+      p.vel.y -= g * 18 * p.gravity * dt;
+      p.pos.addScaledVector(p.vel, dt);
+      const k = p.life / p.maxLife;
+      const s = p.size * (0.35 + 0.65 * k);
+      p.mesh.position.copy(p.pos);
+      p.mesh.scale.set(s, s, s);
+      p.mesh.rotation.set(p.pos.x * 1.7, p.pos.y * 1.3, 0);
+    }
+  }
+
+  // ----------------------------------------------------------- raycasting
+  function raycastVoxels(origin, dir, maxDist) {
+    let x = Math.floor(origin.x), y = Math.floor(origin.y), z = Math.floor(origin.z);
+    const stepX = dir.x > 0 ? 1 : dir.x < 0 ? -1 : 0;
+    const stepY = dir.y > 0 ? 1 : dir.y < 0 ? -1 : 0;
+    const stepZ = dir.z > 0 ? 1 : dir.z < 0 ? -1 : 0;
+    const invX = dir.x !== 0 ? 1 / Math.abs(dir.x) : Infinity;
+    const invY = dir.y !== 0 ? 1 / Math.abs(dir.y) : Infinity;
+    const invZ = dir.z !== 0 ? 1 / Math.abs(dir.z) : Infinity;
+    let tMaxX = stepX > 0 ? (x + 1 - origin.x) * invX : stepX < 0 ? (origin.x - x) * invX : Infinity;
+    let tMaxY = stepY > 0 ? (y + 1 - origin.y) * invY : stepY < 0 ? (origin.y - y) * invY : Infinity;
+    let tMaxZ = stepZ > 0 ? (z + 1 - origin.z) * invZ : stepZ < 0 ? (origin.z - z) * invZ : Infinity;
+    let nx = 0, ny = 0, nz = 0;
+    let dist = 0;
+
+    while (dist <= maxDist) {
+      const id = getBlock(x, y, z);
+      if (id !== AIR) return { x, y, z, id, nx, ny, nz, dist };
+      if (tMaxX < tMaxY && tMaxX < tMaxZ) {
+        x += stepX; dist = tMaxX; tMaxX += invX; nx = -stepX; ny = 0; nz = 0;
+      } else if (tMaxY < tMaxZ) {
+        y += stepY; dist = tMaxY; tMaxY += invY; nx = 0; ny = -stepY; nz = 0;
+      } else {
+        z += stepZ; dist = tMaxZ; tMaxZ += invZ; nx = 0; ny = 0; nz = -stepZ;
+      }
+    }
+    return null;
+  }
+
+  function viewRay() {
+    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+    return { origin: camera.position.clone(), dir };
+  }
+
+  function blockTouchesPlayer(bx, by, bz) {
+    const p = player.pos, r = player.radius + 0.06, h = player.half + 0.06;
+    return (bx + 1 > p.x - r && bx < p.x + r &&
+      by + 1 > p.y - h && by < p.y + h &&
+      bz + 1 > p.z - r && bz < p.z + r);
+  }
+
+  function mineLookedAtBlock() {
+    const { origin, dir } = viewRay();
+    const hit = raycastVoxels(origin, dir, 6.0);
+    if (!hit) return;
+    const id = hit.id;
+    setBlock(hit.x, hit.y, hit.z, AIR);
+    emitParticles(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, BLOCK_COLORS[id] || 0xffffff, 10, 3.2, 0.22, 0.6, 1);
+    sfx('mine');
+  }
+
+  function placeSelectedBlock() {
+    if (game.state !== 'playing') return;
+    const { origin, dir } = viewRay();
+    const hit = raycastVoxels(origin, dir, 6.0);
+    if (!hit) return;
+    const tx = hit.x + hit.nx, ty = hit.y + hit.ny, tz = hit.z + hit.nz;
+    if (ty < YMIN || ty >= YMIN + LY) return;
+    if (getBlock(tx, ty, tz) !== AIR) return;
+    if (blockTouchesPlayer(tx, ty, tz)) return;
+    const id = HOTBAR[game.selected];
+    setBlock(tx, ty, tz, id);
+    emitParticles(tx + 0.5, ty + 0.5, tz + 0.5, BLOCK_COLORS[id], 5, 1.8, 0.16, 0.35, 1);
+    sfx('place');
+  }
+
+  // ------------------------------------------------------------ movement
+  function collidesAt(p) {
+    const r = player.radius - 0.003, h = player.half - 0.003;
+    const x0 = Math.floor(p.x - r), x1 = Math.floor(p.x + r);
+    const y0 = Math.floor(p.y - h), y1 = Math.floor(p.y + h);
+    const z0 = Math.floor(p.z - r), z1 = Math.floor(p.z + r);
+    for (let x = x0; x <= x1; x++)
+      for (let y = y0; y <= y1; y++)
+        for (let z = z0; z <= z1; z++)
+          if (isSolid(x, y, z)) return true;
+    return false;
+  }
+
+  function tryAxis(axis, amount) {
+    if (amount === 0) return;
+    const steps = Math.max(1, Math.ceil(Math.abs(amount) / 0.16));
+    const d = amount / steps;
+    const key = axis === 0 ? 'x' : axis === 1 ? 'y' : 'z';
+    for (let i = 0; i < steps; i++) {
+      player.pos[key] += d;
+      if (collidesAt(player.pos)) {
+        player.pos[key] -= d;
+        if (axis === 1) player.vel.y = 0;
+        else player.vel[key] = 0;
+        return;
+      }
+    }
+  }
+
+  function probeGround() {
+    const g = gravitySign();
+    const p = player.pos;
+    const yEdge = p.y - g * (player.half + 0.09);
+    const yb = Math.floor(yEdge);
+    const r = player.radius * 0.9;
+    const x0 = Math.floor(p.x - r), x1 = Math.floor(p.x + r);
+    const z0 = Math.floor(p.z - r), z1 = Math.floor(p.z + r);
+    for (let x = x0; x <= x1; x++)
+      for (let z = z0; z <= z1; z++)
+        if (isSolid(x, yb, z)) return true;
+    return false;
+  }
+
+  function updatePlayer(dt) {
+    if (game.state !== 'playing') return;
+    const g = gravitySign();
+
+    // -------- horizontal intent in camera-yaw space
+    let ix = 0, iz = 0;
+    if (keys['KeyW'] || keys['ArrowUp']) iz += 1;
+    if (keys['KeyS'] || keys['ArrowDown']) iz -= 1;
+    if (keys['KeyA'] || keys['ArrowLeft']) ix -= 1;
+    if (keys['KeyD'] || keys['ArrowRight']) ix += 1;
+    const len = Math.hypot(ix, iz);
+    if (len > 0) { ix /= len; iz /= len; }
+
+    const sprint = keys['ShiftLeft'] || keys['ShiftRight'];
+    const speed = (sprint ? player.sprintSpeed : player.walkSpeed) * (player.onGround ? 1 : 0.94);
+    const sinY = Math.sin(player.yaw), cosY = Math.cos(player.yaw);
+    // forward (yaw 0 looks toward -Z)
+    const fx = -sinY, fz = -cosY;
+    const rx = cosY, rz = -sinY;
+    const wishX = (fx * iz + rx * ix) * speed;
+    const wishZ = (fz * iz + rz * ix) * speed;
+
+    const accel = player.onGround ? 15 : 6.5;
+    player.vel.x += (wishX - player.vel.x) * Math.min(1, accel * dt);
+    player.vel.z += (wishZ - player.vel.z) * Math.min(1, accel * dt);
+
+    // -------- gravity + jump
+    player.vel.y -= g * 27 * dt;
+    player.coyote = Math.max(0, player.coyote - dt);
+    player.jumpBuffer = Math.max(0, player.jumpBuffer - dt);
+    if (player.onGround) player.coyote = 0.12;
+    if (player.jumpBuffer > 0 && player.coyote > 0) {
+      player.vel.y = g * player.jumpSpeed;
+      player.onGround = false;
+      player.coyote = 0;
+      player.jumpBuffer = 0;
+      tone(300, 0.08, 'triangle', 0.07, 420);
+    }
+
+    player.vel.y = clamp(player.vel.y, -42, 42);
+
+    // -------- integrate with collision, one axis at a time
+    tryAxis(0, player.vel.x * dt);
+    tryAxis(2, player.vel.z * dt);
+    tryAxis(1, player.vel.y * dt);
+
+    player.onGround = probeGround();
+    if (player.onGround && player.vel.y * g < 0) player.vel.y = 0;
+
+    // -------- water-less safety nets
+    if (player.pos.y < -78) {
+      respawn('The clouds caught you');
+    }
+    if (player.flipped && player.pos.y > 48) {
+      player.flipped = false;
+      player.vel.y = 0;
+      showToast('Nothing above — gravity snaps back');
+      sfx('flip');
+    }
+
+    updateCamera(dt);
+  }
+
+  function updateCamera(dt) {
+    const g = gravitySign();
+    camera.position.set(
+      player.pos.x,
+      player.pos.y + g * player.eye,
+      player.pos.z
+    );
+    const targetRoll = player.flipped ? Math.PI : 0;
+    player.roll += (targetRoll - player.roll) * Math.min(1, 12 * dt);
+    const euler = new THREE.Euler(player.pitch, player.yaw, 0, 'YXZ');
+    camera.quaternion.setFromEuler(euler);
+    if (Math.abs(player.roll) > 0.001) {
+      const rollQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), player.roll);
+      camera.quaternion.multiply(rollQ);
+    }
+  }
+
+  function toggleGravity() {
+    player.flipped = !player.flipped;
+    player.vel.y = gravitySign() * 2.6;
+    player.onGround = false;
+    player.coyote = 0;
+    $('flipPill').classList.toggle('on', player.flipped);
+    sfx('flip');
+    showToast(player.flipped ? 'Gravity flipped — mind the ceiling' : 'Gravity restored');
+    emitParticles(player.pos.x, player.pos.y, player.pos.z, player.flipped ? 0xb79bff : 0x9fe6ff, 18, 3.5, 0.16, 0.7, 0);
+  }
+
+  function respawn(msg) {
+    player.pos.copy(spawnPoint);
+    player.vel.set(0, 0, 0);
+    player.flipped = false;
+    player.roll = 0;
+    player.pitch = -0.1;
+    player.onGround = false;
+    $('flipPill').classList.remove('on');
+    showToast(msg || 'The isle pulls you back');
+  }
+
+  function selectSlot(i) {
+    game.selected = clamp(i, 0, HOTBAR.length - 1);
+    document.querySelectorAll('#hotbar .slot').forEach((el, idx) => {
+      el.classList.toggle('active', idx === game.selected);
+    });
+  }
+  // =====================================================================
+  //  SKY SHARDS
+  // =====================================================================
+  const shards = [];
+  let shardGroup = null;
+
+  function makeGlowTexture() {
+    const c = document.createElement('canvas');
+    c.width = c.height = 64;
+    const g = c.getContext('2d');
+    const grad = g.createRadialGradient(32, 32, 1, 32, 32, 32);
+    grad.addColorStop(0, 'rgba(255,255,235,1)');
+    grad.addColorStop(0.25, 'rgba(255,232,140,0.85)');
+    grad.addColorStop(0.6, 'rgba(255,196,70,0.28)');
+    grad.addColorStop(1, 'rgba(255,180,40,0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 64, 64);
+    return new THREE.CanvasTexture(c);
+  }
+
+  function initShards() {
+    shardGroup = new THREE.Group();
+    scene.add(shardGroup);
+
+    const coreGeo = new THREE.OctahedronGeometry(0.4, 0);
+    const coreMat = new THREE.MeshLambertMaterial({
+      color: 0xffcf57, emissive: 0xd98a12, emissiveIntensity: 0.55
+    });
+    const ringGeo = new THREE.TorusGeometry(0.72, 0.035, 5, 22);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xfff3b0, transparent: true, opacity: 0.9 });
+    const glowTex = makeGlowTexture();
+
+    shardSpawns.forEach((spawn, i) => {
+      const group = new THREE.Group();
+      const core = new THREE.Mesh(coreGeo, coreMat);
+      core.castShadow = true;
+      group.add(core);
+
+      const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTex, color: 0xffc74a, transparent: true, opacity: 0.5,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      }));
+      halo.scale.set(1.15, 1.15, 1);
+      group.add(halo);
+
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = Math.PI / 2;
+      group.add(ring);
+      const ring2 = new THREE.Mesh(ringGeo, ringMat);
+      ring2.rotation.z = Math.PI / 2.4;
+      group.add(ring2);
+
+      group.position.set(spawn.x, spawn.y + 0.85, spawn.z);
+      // a warm pool of light so the cavern glows around the shard
+      const lamp = new THREE.PointLight(0xffc247, 1.5, 11, 1.6);
+      lamp.position.set(0, 0.1, 0);
+      group.add(lamp);
+      shardGroup.add(group);
+      shards.push({
+        group, core, ring, ring2, halo,
+        base: group.position.clone(),
+        collected: false,
+        phase: i * 1.17
+      });
+    });
+  }
+
+  function updateShards(dt, t) {
+    if (!shardGroup) return;
+    for (const s of shards) {
+      if (s.collected) continue;
+      s.group.rotation.y += dt * 1.25;
+      s.core.rotation.x += dt * 0.7;
+      s.ring.rotation.z += dt * 0.9;
+      s.ring2.rotation.y += dt * 1.4;
+      s.group.position.y = s.base.y + Math.sin(t * 1.8 + s.phase) * 0.14;
+      const pulse = 1.12 + Math.sin(t * 2.4 + s.phase) * 0.1;
+      s.halo.scale.set(pulse, pulse, 1);
+
+      const d = s.group.position.distanceTo(player.pos);
+      if (d < 1.9) collectShard(s);
+    }
+  }
+
+  function collectShard(s) {
+    if (s.collected) return;
+    s.collected = true;
+    s.group.visible = false;
+    game.shards++;
+    $('shardCount').textContent = String(game.shards);
+    document.querySelectorAll('#shardPips i').forEach((el, i) => {
+      el.classList.toggle('on', i < game.shards);
+    });
+    emitParticles(s.group.position.x, s.group.position.y, s.group.position.z, 0xffc93a, 24, 4.6, 0.12, 1.1, 0.2);
+    emitParticles(s.group.position.x, s.group.position.y, s.group.position.z, 0xfff0b8, 10, 2.4, 0.16, 0.8, 0);
+    sfx('shard');
+    if (game.shards >= SHARD_TOTAL) {
+      showToast('All eight shards — the sky bridge awakens!', 4200);
+      buildBridge();
+    } else {
+      showToast('Sky Shard ' + game.shards + ' / ' + SHARD_TOTAL, 2200);
+    }
+    flashShardPanel();
+  }
+
+  function flashShardPanel() {
+    const panel = $('shardPanel');
+    panel.animate(
+      [{ transform: 'scale(1)' }, { transform: 'scale(1.12)' }, { transform: 'scale(1)' }],
+      { duration: 380, easing: 'ease-out' }
+    );
+  }
+
+  // =====================================================================
+  //  EDGE COLLAPSE — the rim drops away every 30 seconds
+  // =====================================================================
+  let rimLimit = HALF;
+  const RIM_MIN = 13;
+  let shakeTime = 0;
+
+  function collapseEdge() {
+    rimLimit = Math.max(RIM_MIN, rimLimit - 1.6);
+    let removed = 0;
+    let debris = 0;
+    for (let x = -HALF; x < HALF; x++) {
+      for (let z = -HALF; z < HALF; z++) {
+        if (isleDistance(x, z) < rimLimit) continue;
+        // the north dock is spared so the golden bridge always has a footing
+        if (Math.abs(x) <= 4 && z <= -17) continue;
+        let columnRemoved = false;
+        for (let y = YMIN; y < YMIN + LY; y++) {
+          if (!isSolid(x, y, z)) continue;
+          if (debris < 46 && y > 6) {
+            emitParticles(x + 0.5, y + 0.6, z + 0.5,
+              hash2(x, z, 21) > 0.5 ? 0x8a5a30 : 0x63b83c, 2, 2.6, 0.45, 2.4, 1);
+            debris++;
+          }
+          setBlock(x, y, z, AIR);
+          removed++;
+          columnRemoved = true;
+        }
+        if (columnRemoved) debris += 0;
+      }
+    }
+    game.collapses++;
+    shakeTime = 0.9;
+    sfx('collapse');
+    if (removed > 0) {
+      showToast('The rim gives way — ' + (SHARD_TOTAL - game.shards) + ' shards still buried', 3200);
+    }
+  }
+
+  // =====================================================================
+  //  GOLDEN BRIDGE
+  // =====================================================================
+  const bridgeQueue = [];
+  let bridgeTimer = 0;
+
+  function buildBridge() {
+    if (game.bridgesBuilt) return;
+    game.bridgesBuilt = true;
+    const y = BASE_TOP;
+    for (let z = BRIDGE_Z0; z >= BRIDGE_Z1; z--) {
+      for (let x = -2; x <= 2; x++) {
+        bridgeQueue.push([x, y, z, GOLD]);
+        // low golden kerb so the walkway reads as a road
+        if (x === 0) bridgeQueue.push([x, y - 1, z, GOLD]);
+      }
+      // lantern posts along both sides
+      if ((BRIDGE_Z0 - z) % 6 === 3) {
+        bridgeQueue.push([-2, y + 1, z, GLOWBLOCK]);
+        bridgeQueue.push([2, y + 1, z, GLOWBLOCK]);
+      }
+    }
+    bridgeTimer = 0.32;
+    sfx('bridge');
+  }
+
+  function updateBridge(dt) {
+    if (!bridgeQueue.length) return;
+    bridgeTimer -= dt;
+    if (bridgeTimer > 0) return;
+    bridgeTimer = 0.022;
+    let budget = 16;
+    while (budget-- > 0 && bridgeQueue.length) {
+      const [x, y, z, id] = bridgeQueue.shift();
+      if (getBlock(x, y, z) === AIR) {
+        setBlock(x, y, z, id);
+        if (Math.random() > 0.92) {
+          emitParticles(x + 0.5, y + 1.2, z + 0.5, 0xffe066, 1, 1.6, 0.14, 0.7, 0.4);
+        }
+      }
+    }
+  }
+
+  function checkWin() {
+    if (game.state !== 'playing' || !game.bridgesBuilt) return;
+    const d = Math.hypot(player.pos.x - 0.5, player.pos.z - (GOLD_Z + 0.5));
+    if (d < 11 && player.pos.y > 9 && player.pos.y < 26) winGame();
+  }
+
+  // =====================================================================
+  //  HUD + SCREENS
+  // =====================================================================
+  let toastTimer = null;
+
+  function showToast(msg, ms) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('on');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('on'), ms || 2400);
+  }
+
+  function formatTime(seconds) {
+    const s = Math.max(0, Math.floor(seconds));
+    const m = Math.floor(s / 60);
+    return m + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  function paintHotbar() {
+    const slots = document.querySelectorAll('#hotbar .slot canvas');
+    slots.forEach((cv, i) => {
+      const def = BLOCKS[HOTBAR[i]];
+      const ctx = cv.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, 32, 32);
+      if (!atlasSource || !def) return;
+      const tile = def.top;
+      const col = tile % ATLAS_N, row = (tile / ATLAS_N) | 0;
+      ctx.drawImage(atlasSource, col * TILE_PX, row * TILE_PX, TILE_PX, TILE_PX, 0, 0, 32, 32);
+    });
+  }
+
+  function updateHUD(dt) {
+    const obj = $('objective');
+    const wanted = game.shards >= SHARD_TOTAL
+      ? 'Cross the golden bridge'
+      : 'Dig out the sky shards — ' + (SHARD_TOTAL - game.shards) + ' left';
+    if (obj && obj.textContent !== wanted) obj.textContent = wanted;
+
+    const t = game.collapseTimer;
+    const timeEl = $('collapseTime');
+    timeEl.textContent = '0:' + String(Math.max(0, Math.ceil(t))).padStart(2, '0');
+    timeEl.classList.toggle('warn', t <= 8);
+    $('collapseFill').style.width = clamp((t / (COLLAPSE_MS / 1000)) * 100, 0, 100) + '%';
+    $('collapseFill').style.background = t <= 8
+      ? 'linear-gradient(90deg,#ffb347,#ff6a3d)'
+      : 'linear-gradient(90deg,#ffe27a,#ffb347)';
+  }
+
+  function startGame() {
+    ensureAudio();
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    game.state = 'playing';
+    game.startedAt = performance.now();
+    game.elapsed = 0;
+    game.collapseTimer = COLLAPSE_MS / 1000;
+    $('startScreen').classList.add('hidden');
+    $('pauseScreen').classList.add('hidden');
+    document.body.classList.add('playing');
+    requestLock();
+    showToast('Eight shards lie beneath your feet — dig!', 3600);
+  }
+
+  function pauseGame() {
+    if (game.state !== 'playing') return;
+    game.state = 'paused';
+    $('pauseStats').textContent = game.shards + ' / ' + SHARD_TOTAL +
+      ' shards · ' + formatTime(game.elapsed) + ' elapsed · ' + game.collapses + ' collapses';
+    $('pauseScreen').classList.remove('hidden');
+    document.body.classList.remove('playing');
+    if (document.pointerLockElement) document.exitPointerLock();
+  }
+
+  function resumeGame() {
+    if (game.state !== 'paused') return;
+    game.state = 'playing';
+    $('pauseScreen').classList.add('hidden');
+    document.body.classList.add('playing');
+    requestLock();
+  }
+
+  function winGame() {
+    if (game.state === 'won') return;
+    game.state = 'won';
+    // scenic framing: gold under foot, main isle and sky behind
+    camera.position.set(-13, 20.5, -45);
+    camera.lookAt(0, 11, GOLD_Z);
+    if (document.pointerLockElement) document.exitPointerLock();
+    $('winTime').textContent = formatTime(game.elapsed);
+    $('winScreen').classList.remove('hidden');
+    document.body.classList.remove('playing');
+    sfx('win');
+    for (let i = 0; i < 5; i++) {
+      emitParticles(
+        player.pos.x + (Math.random() - 0.5) * 6,
+        player.pos.y + 1 + Math.random() * 3,
+        player.pos.z + (Math.random() - 0.5) * 6,
+        [0xffe066, 0xfff6c9, 0x9fe6ff][i % 3], 26, 5.5, 0.22, 1.8, 0.15
+      );
+    }
+  }
+
+  // =====================================================================
+  //  MAIN LOOP
+  // =====================================================================
+  let lastTime = performance.now();
+  let clockTime = 0;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const dt = Math.min(0.048, Math.max(0.0001, (now - lastTime) / 1000));
+    lastTime = now;
+    clockTime += dt;
+
+    if (game.state === 'playing') {
+      game.elapsed += dt;
+      game.collapseTimer -= dt;
+      if (game.collapseTimer <= 0) {
+        collapseEdge();
+        game.collapseTimer = COLLAPSE_MS / 1000;
+      }
+      updatePlayer(dt);
+      updateShards(dt, clockTime);
+      updateBridge(dt);
+      checkWin();
+      updateHUD(dt);
+    } else if (game.state === 'menu') {
+      // slow scenic orbit behind the title card
+      const a = clockTime * 0.055;
+      camera.position.set(Math.cos(a) * 46, 33 + Math.sin(a * 0.7) * 3, Math.sin(a) * 46 + 6);
+      camera.lookAt(0, 4, -6);
+    } else if (game.state === 'won') {
+      // hold the last framing from winGame()
+    }
+
+    // collapse shake
+    if (shakeTime > 0) {
+      shakeTime = Math.max(0, shakeTime - dt);
+      const amp = shakeTime * 0.22;
+      camera.position.x += (Math.random() - 0.5) * amp;
+      camera.position.y += (Math.random() - 0.5) * amp;
+    }
+
+    updateCloudMatrices(dt);
+    updateParticles(dt);
+    flushDirtyChunks();
+
+    skyDome.position.copy(camera.position);
+    sunLight.position.set(camera.position.x + 46, 82, camera.position.z + 28);
+    sunLight.target.position.set(camera.position.x, 6, camera.position.z - 10);
+    sunLight.target.updateMatrixWorld();
+
+    renderer.render(scene, camera);
+  }
+
+  // =====================================================================
+  //  BOOT
+  // =====================================================================
+  function showWebGLFailure() {
+    const fail = $('webglFail');
+    if (fail) fail.classList.add('show');
+    const loading = $('loading');
+    if (loading) loading.style.display = 'none';
+  }
+
+  function boot() {
+    if (typeof THREE === 'undefined') { showWebGLFailure(); return; }
+    try {
+      initRenderer();
+    } catch (err) {
+      showWebGLFailure();
+      return;
+    }
+    initSky();
+    initLights();
+
+    generateIsland();
+    generateGoldenIsle();
+    rebuildAll();
+
+    initParticles();
+    initShards();
+    initClouds();
+    initInput();
+    paintHotbar();
+    selectSlot(0);
+
+    player.pos.copy(spawnPoint);
+    player.pos.y += 0.6;
+    player.yaw = 0.15;
+    game.collapseTimer = COLLAPSE_MS / 1000;
+    $('shardCount').textContent = '0';
+
+    updateCamera(0.016);
+    camera.position.set(46, 33, 46);
+    camera.lookAt(0, 4, -6);
+
+    $('loading').style.display = 'none';
+    lastTime = performance.now();
+    requestAnimationFrame(frame);
+
+    // debug / test hook (harmless in normal play)
+    window.__skyflip = {
+      game, player, shards,
+      start: startGame,
+      teleport(x, y, z, yaw, pitch) {
+        player.pos.set(x, y, z);
+        player.vel.set(0, 0, 0);
+        if (yaw !== undefined) player.yaw = yaw;
+        if (pitch !== undefined) player.pitch = pitch;
+        updateCamera(0.016);
+      },
+      look(yaw, pitch) { player.yaw = yaw; player.pitch = pitch; updateCamera(0.016); },
+      flip: toggleGravity,
+      collect(i) { if (shards[i]) collectShard(shards[i]); },
+      collectAll() { shards.forEach((s) => collectShard(s)); },
+      mine: mineLookedAtBlock,
+      place: placeSelectedBlock,
+      select: selectSlot,
+      collapse: collapseEdge,
+      setTimer(v) { game.collapseTimer = v; },
+      pose(x, y, z, yaw, pitch, flipped) {
+        player.pos.set(x, y, z);
+        player.vel.set(0, 0, 0);
+        player.yaw = yaw; player.pitch = pitch;
+        player.flipped = !!flipped;
+        player.roll = flipped ? Math.PI : 0;
+        $('flipPill').classList.toggle('on', !!flipped);
+        updateCamera(0.016);
+      },
+      advance(seconds) {
+        const step = 1 / 60;
+        let left = Math.min(90, Math.max(0, seconds));
+        while (left > 0) {
+          const dt = Math.min(step, left);
+          game.elapsed += dt;
+          game.collapseTimer -= dt;
+          if (game.collapseTimer <= 0) { collapseEdge(); game.collapseTimer = COLLAPSE_MS / 1000; }
+          updatePlayer(dt);
+          updateShards(dt, clockTime);
+          updateBridge(dt);
+          checkWin();
+          updateHUD(dt);
+          left -= dt;
+        }
+        flushDirtyChunks();
+      },
+      win: winGame,
+      particlesAlive() {
+        return particles.filter((p) => p.alive).slice(0, 12).map((p) => ({
+          pos: p.pos.toArray().map((v) => +v.toFixed(1)),
+          color: p.mesh.material.color.getHexString(),
+          visible: p.mesh.visible
+        }));
+      },
+      stats() {
+        return {
+          state: game.state, shards: game.shards, collapses: game.collapses,
+          pos: [player.pos.x, player.pos.y, player.pos.z], yaw: player.yaw, pitch: player.pitch,
+          chunks: chunkStore.size, blocks: (() => { let n = 0; chunkStore.forEach(c => n += c.blocks.size); return n; })()
+        };
+      },
+      shardSpawns: shardSpawns.map((p) => [p.x, p.y, p.z])
+    };
+  }
+
+  boot();
+
+  // ---------------------------------------------------------------- resize
   window.addEventListener('resize', () => {
+    if (!renderer || !camera) return;
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight, false);
+    renderer.setSize(window.innerWidth, window.innerHeight);
   });
-  requestAnimationFrame(frame);
-}
 
-boot();
-
-// ---------------------------------------------------------------- debug hooks
-window.__skyflip = {
-  get mode() { return state.mode; },
-  get shards() { return state.shards; },
-  get selected() { return DEFS[selectedBlock()].name; },
-  get gravity() { return player.gravityDir; },
-  get elapsed() { return state.elapsed; },
-  get crumbleTimer() { return state.crumbleTimer; },
-  get bridgeBuilt() { return bridgeBuilt; },
-  pos() { return { x: player.pos.x, y: player.pos.y, z: player.pos.z }; },
-  get onGround() { return player.onGround; },
-  get yaw() { return player.yaw; },
-  get pitch() { return player.pitch; },
-  aimAt(x, y, z) {
-    const eyeY = player.pos.y + (-player.gravityDir) * 0.64;
-    const dx = x - player.pos.x, dy = y - eyeY, dz = z - player.pos.z;
-    const horiz = Math.hypot(dx, dz);
-    player.yaw = Math.atan2(-dx, -dz);
-    const theta = Math.atan2(dy, horiz);
-    player.pitch = player.gravityDir === 1 ? -theta : theta;
-    updateCamera(0);
-  },
-  target() { return currentTarget(); },
-  start() { startRun(); },
-  reset() { restartRun(); },
-  flip() { return flipGravity(); },
-  mine() { return mineTarget(); },
-  place() { return placeSelected(); },
-  select(i) { state.slot = clamp(i, 0, 3); updateHud(true); },
-  giveShards(n) {
-    for (let i = 0; i < n; i++) {
-      const cell = shardCells.find((c) => getBlock(c.x, c.y, c.z) === SHARD);
-      if (!cell) break;
-      breakBlock(cell.x, cell.y, cell.z, false);
-      shardCells.splice(shardCells.indexOf(cell), 1);
-    }
-    return state.shards;
-  },
-  forceCrumble() { state.crumbleTimer = 0.0001; crumbleEdge(); return state.crumbleCycles; },
-  shardTotal() { return shardCells.filter((c) => getBlock(c.x, c.y, c.z) === SHARD).length; },
-  simulate(seconds) {
-    const steps = Math.max(1, Math.round((seconds || 0.5) * 60));
-    for (let i = 0; i < steps; i++) updatePlayer(1 / 60);
-    updateCamera(0);
-    return { pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z }, onGround: player.onGround };
-  },
-  getBlock(x, y, z) { return getBlock(x, y, z); },
-  setBlock(x, y, z, id) { setRaw(x, y, z, id); markDirty(x, z); flushDirty(); },
-  findShard() { const c = shardCells.find((s) => getBlock(s.x, s.y, s.z) === SHARD); return c ? { x: c.x, y: c.y, z: c.z } : null; },
-  teleport(x, y, z) { player.pos.set(x, y, z); player.vel.set(0, 0, 0); },
-  look(yaw, pitch) { player.yaw = yaw; player.pitch = pitch; updateCamera(0); },
-  setInputOverride(v) { inputOverride = !!v; },
-  allowInput(v) { inputOverride = !!v; },
-  forceMode(m) { state.mode = m; if (m === 'play') { hideOverlay(); document.body.classList.add('playing'); } },
-  teleportToGold() {
-    const rim = Math.round(GOLD.r * 0.55);
-    player.pos.set(GOLD.x + 0.5, GOLD.top + 2.0, GOLD.z + rim + 0.5);
-    player.vel.set(0, 0, 0);
-    player.gravityDir = -1;
-    updateCamera(0);
-  },
-  frameTimes() { return frameDurations.slice(); },
-  stats() { return { calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, chunks: chunkMeshes.size, particles: particles.length, size: [renderer.domElement.width, renderer.domElement.height] }; },
-  renderOff(v) { renderOff = !!v; },
-  hide(part, hidden) {
-    const map = { terrain: chunkGroup, sky: skyDome, stars, clouds: cloudGroup, sun: sunSprite, particles: particleMesh };
-    if (part === 'sprites') {
-      shardSprites.forEach((s) => { s.visible = !hidden; });
-      if (goldenBeacon) goldenBeacon.visible = !hidden;
-      return true;
-    }
-    if (!map[part]) return false;
-    map[part].visible = !hidden;
-    return true;
-  },
-  bench(n) {
-    const times = [];
-    for (let i = 0; i < (n || 3); i++) {
-      const t0 = performance.now();
-      renderer.render(scene, camera);
-      times.push(performance.now() - t0);
-    }
-    return times;
-  },
-  gotoShard() {
-    const c = shardCells.find((s) => getBlock(s.x, s.y, s.z) === SHARD);
-    if (!c) return null;
-    const bottom = bottomSolidAt(c.x, c.z);
-    player.gravityDir = 1;
-    player.pos.set(c.x + 0.5, bottom - player.halfH - 0.05, c.z + 0.5);
-    player.vel.set(0, 0, 0);
-    this.aimAt(c.x + 0.5, c.y + 0.5, c.z + 0.5);
-    return { x: c.x, y: c.y, z: c.z };
-  },
-};
+})();
