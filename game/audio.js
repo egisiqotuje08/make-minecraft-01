@@ -135,15 +135,23 @@
 
   const sounds = {
     break: function () {
-      noiseBurst(0.18, 0.22, 1800, 0);
-      noiseBurst(0.09, 0.12, 700, 0.01);
-      tone(185, 0.15, 'square', 0.075, 0, 82);
-      tone(92, 0.2, 'sine', 0.09, 0, 58);
+      // a small random detune per hit: a run of mining never sounds looped
+      const p = 0.88 + Math.random() * 0.24;
+      noiseBurst(0.18, 0.22, 1800 * p, 0);
+      noiseBurst(0.09, 0.12, 700 * p, 0.01);
+      tone(185 * p, 0.15, 'square', 0.075, 0, 82 * p);
+      tone(92 * p, 0.2, 'sine', 0.09, 0, 58 * p);
     },
     place: function () {
-      tone(250, 0.09, 'triangle', 0.16, 0, 150);
-      tone(124, 0.08, 'sine', 0.07, 0.01, 96);
-      noiseBurst(0.06, 0.1, 2600, 0, true);
+      const p = 0.94 + Math.random() * 0.12;
+      tone(250 * p, 0.09, 'triangle', 0.16, 0, 150 * p);
+      tone(124 * p, 0.08, 'sine', 0.07, 0.01, 96 * p);
+      noiseBurst(0.06, 0.1, 2600 * p, 0, true);
+    },
+    // ten seconds before the rim gives way: two short, dry pips
+    tick: function () {
+      tone(1180, 0.06, 'square', 0.045, 0);
+      tone(590, 0.1, 'sine', 0.06, 0.02);
     },
     jump: function () {
       tone(380, 0.1, 'sine', 0.07, 0, 620);

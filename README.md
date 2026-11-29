@@ -27,7 +27,7 @@ The **rim collapse** counter is always running. Every 30 seconds the outer ring 
 | --- | --- |
 | `W` `A` `S` `D` | Move |
 | Mouse | Look around (pointer lock) |
-| `Space` | Jump (when inverted, jump away from the sky floor) |
+| `Space` | Jump (when inverted, jump away from the sky floor; a short grace still jumps just after you leave a ledge) |
 | Left click | Mine the highlighted block |
 | Right click | Place the selected block |
 | `1` `2` `3` `4` | Select moss, soil, rock, or timber |
@@ -45,7 +45,8 @@ Gravity is a choice. Pressing **F** reverses it in place: the sky becomes a walk
 - **Full excavation** — face-culled voxel meshing rebuilds only the block types that changed, so mining and building stay immediate.
 - **Eight hand-carved shard chambers** linked by tunnels and vertical shafts, each with its own glow.
 - **Synthesised sound** (`game/audio.js`): wind, mining thuds, block placement, the gravity whoosh, shard chimes, collapse rumble, and a win fanfare. No audio files.
-- **Crumbling rim** that removes the outer ring block by block every 30 seconds.
+- **Crumbling rim** that removes the outer ring block by block every 30 seconds, with the HUD panel pulsing coral and a chime ten seconds before each collapse.
+- **Forgiving jumps** — a short coyote-time grace after stepping off any ledge, in either gravity.
 - **A real fail state** — the sea ends the run, with a stats card and a retry.
 - **Gold bridge and golden isle** raised by the eighth shard; reaching it opens the win screen.
 - **HUD** with shard pips, shard compass, gravity state, collapse countdown, hotbar, crosshair, highlights, mining particles, and a sound toggle.

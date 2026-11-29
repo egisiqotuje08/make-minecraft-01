@@ -39,6 +39,7 @@
   const WALK_SPEED = 5.4;
   const AIR_CONTROL = 24;
   const JUMP_SPEED = 8.7;
+  const COYOTE_TIME = 0.14;
   const PLAYER_W = 0.34;
   const PLAYER_H = 1.72;
   const EYE_OFFSET = 0.66;
@@ -648,6 +649,7 @@
   let flipKick = 0;
   let shake = 0;
   let jumpBuffer = 0;
+  let coyote = 0;
   let mineCooldown = 0;
   let fallStartY = null;
 
@@ -1094,11 +1096,14 @@
       player.vel.x += (wx * speed - player.vel.x) * k;
       player.vel.z += (wz * speed - player.vel.z) * k;
 
+      // a short grace after leaving a ledge, so a jump a hair late still lands
+      coyote = player.onGround ? COYOTE_TIME : Math.max(0, coyote - dt);
       jumpBuffer = Math.max(0, jumpBuffer - dt);
-      if ((keys['Space'] || jumpBuffer > 0) && player.onGround) {
+      if ((keys['Space'] || jumpBuffer > 0) && (player.onGround || coyote > 0)) {
         player.vel.y = -gravity * JUMP_SPEED;
         player.onGround = false;
         jumpBuffer = 0;
+        coyote = 0;
         if (Audio) Audio.play('jump');
       }
 
@@ -1406,9 +1411,11 @@
    *  The crumbling rim
    * ------------------------------------------------------------------ */
   const collapse = { radius: HALF - 0.8, timer: COLLAPSE_EVERY, queue: [], qi: 0, frozen: false };
+  let collapseWarned = false;
 
   function triggerCollapse() {
     if (collapse.frozen) return;
+    collapseWarned = false;
     collapse.radius = Math.max(MIN_RADIUS, collapse.radius - 1.35);
     const doomed = [];
     for (let t = 1; t <= 5; t++) {
@@ -1437,6 +1444,11 @@
   function updateCollapse(dt) {
     if (started && !won && !lost && !collapse.frozen) {
       collapse.timer -= dt;
+      if (!collapseWarned && collapse.timer <= 10 && collapse.timer > 0) {
+        collapseWarned = true;
+        if (Audio) Audio.play('tick');
+        toast('10 seconds — the rim is about to give way');
+      }
       if (collapse.timer <= 0) {
         collapse.timer = COLLAPSE_EVERY;
         triggerCollapse();
@@ -1459,6 +1471,11 @@
   }
 
   function refreshCollapseHud() {
+    const panel = $('collapsePanel');
+    if (panel) {
+      const urgent = started && !won && !lost && !collapse.frozen && collapse.timer > 0 && collapse.timer <= 10;
+      panel.classList.toggle('urgent', urgent);
+    }
     const timeEl = $('collapseTime');
     if (timeEl) {
       const t = collapse.frozen ? 0 : Math.max(0, Math.ceil(collapse.timer));

@@ -76,6 +76,13 @@
   #collapsePanel { padding: 9px 13px; min-width: 212px; }
   .collapse-head { display: flex; justify-content: space-between; font-size: 9.5px; letter-spacing: .14em; color: var(--muted); text-transform: uppercase; }
   #collapseTime { color: #ffd9a0; }
+  #collapsePanel.urgent { border-color: rgba(255, 138, 92, .55); animation: rimPulse 1s ease-in-out infinite; }
+  #collapsePanel.urgent .collapse-head span { color: #ffc3ab; }
+  #collapsePanel.urgent #collapseTime { color: var(--coral); font-weight: 700; }
+  @keyframes rimPulse {
+    0%, 100% { box-shadow: 0 12px 34px rgba(0, 0, 0, .32); }
+    50% { box-shadow: 0 0 24px rgba(255, 138, 92, .38); }
+  }
   .bar { margin-top: 7px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .12); overflow: hidden; }
   #collapseBar { height: 100%; width: 100%; background: linear-gradient(90deg, var(--teal), var(--gold) 55%, var(--coral)); }
   #soundChip {
@@ -226,7 +233,7 @@
   </div>
 
   <div id="crosshair"><span></span></div>
-  <div id="hint"><kbd>WASD</kbd> move · <kbd>Space</kbd> jump · <kbd>LMB</kbd> mine · <kbd>RMB</kbd> place · <kbd>F</kbd> flip gravity · <kbd>1-4</kbd> block · shards are <em>under</em> the isle</div>
+  <div id="hint"><kbd>WASD</kbd> move · <kbd>Space</kbd> jump · <kbd>LMB</kbd> mine · <kbd>RMB</kbd> place · <kbd>F</kbd> flip gravity · <kbd>1-4</kbd> block · <kbd>M</kbd> mute · shards are <em>under</em> the isle</div>
 
   <div id="hotbarWrap">
     <div id="toast"></div>
