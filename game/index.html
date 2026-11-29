@@ -3,129 +3,195 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SKYFLIP ISLE — a floating voxel sandbox</title>
-<meta name="description" content="SKYFLIP ISLE: mine, build and flip gravity on a floating voxel island. Collect 8 Sky Shards before the edges crumble." />
+<title>SKYFLIP ISLE — flip the sky, mine the isle</title>
+<meta name="description" content="SKYFLIP ISLE: a floating voxel sandbox. Mine, build and flip gravity to reach eight Sky Shards before the rim crumbles into the sea." />
 <style>
-  :root{
-    --gold:#ffd24a;
-    --gold-deep:#e0a01c;
-    --ink:#08131f;
-    --panel:rgba(8,20,33,.66);
-    --panel-soft:rgba(11,26,41,.44);
-    --line:rgba(255,255,255,.16);
-    --text:#e9f4ff;
-    --muted:#9db4c9;
+  :root {
+    --gold: #ffd05a;
+    --gold-deep: #dd9a1f;
+    --coral: #ff8a5c;
+    --teal: #79e0c8;
+    --ink: #07141d;
+    --panel: rgba(7, 20, 30, .70);
+    --panel-soft: rgba(9, 26, 38, .45);
+    --line: rgba(255, 255, 255, .15);
+    --text: #eef7fb;
+    --muted: #93adbe;
   }
-  *{box-sizing:border-box}
-  html,body{
-    margin:0;height:100%;overflow:hidden;background:var(--ink);color:var(--text);
-    font-family:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
-    -webkit-font-smoothing:antialiased;
-    user-select:none;
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--ink); color: var(--text);
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
   }
-  canvas.scene{
-    position:fixed;inset:0;display:block;width:100%;height:100%;
-    cursor:crosshair;
-  }
+  canvas.scene { position: fixed; inset: 0; display: block; width: 100%; height: 100%; cursor: crosshair; }
 
-  /* ---------------- HUD ---------------- */
-  #hud{position:fixed;inset:0;pointer-events:none;z-index:5}
-  .hud-top{
-    position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;
-    align-items:flex-start;gap:16px;padding:18px 20px;
+  /* ---------------------------------------------------------------- HUD */
+  #hud { position: fixed; inset: 0; pointer-events: none; z-index: 5; }
+  .hud-top { position: absolute; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 18px 20px; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    backdrop-filter: blur(9px); -webkit-backdrop-filter: blur(9px);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, .32);
   }
-  .panel{
-    background:var(--panel);border:1px solid var(--line);border-radius:12px;
-    backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
-    box-shadow:0 10px 30px rgba(0,0,0,.28);
+  #brandPanel { padding: 12px 15px 13px; min-width: 250px; }
+  .brand-line { display: flex; align-items: center; gap: 9px; }
+  .brand-mark { width: 12px; height: 12px; border-radius: 2px; background: var(--gold); box-shadow: 0 0 14px rgba(255, 208, 90, .9); transform: rotate(12deg); }
+  .brand-name { font-size: 15px; letter-spacing: .23em; font-weight: 700; color: #fff; text-shadow: 0 2px 16px rgba(0, 0, 0, .55); }
+  .brand-sub { margin-top: 5px; font-size: 9.5px; letter-spacing: .15em; text-transform: uppercase; color: var(--muted); }
+  .shard-row { display: flex; align-items: center; gap: 10px; margin-top: 11px; }
+  .shard-pips { display: flex; gap: 5px; }
+  .pip {
+    width: 13px; height: 13px; border-radius: 3px; border: 1px solid rgba(255, 255, 255, .24);
+    background: rgba(255, 255, 255, .05);
+    transition: background .25s, box-shadow .25s, transform .25s;
   }
-  #brandPanel{padding:11px 14px 12px;min-width:236px}
-  .brand-line{display:flex;align-items:baseline;gap:8px}
-  .brand-mark{
-    width:11px;height:11px;border-radius:2px;background:var(--gold);
-    box-shadow:0 0 12px rgba(255,210,74,.85);transform:translateY(1px);
+  .pip.on {
+    background: linear-gradient(160deg, #fff2bd, var(--gold) 55%, var(--gold-deep));
+    border-color: #fff4c9; box-shadow: 0 0 12px rgba(255, 208, 90, .9);
+    transform: translateY(-1px) rotate(-8deg);
   }
-  .brand-name{
-    font-size:15px;letter-spacing:.22em;font-weight:700;color:#fff;
-    text-shadow:0 2px 14px rgba(0,0,0,.5);
+  #shardCount { font-size: 13px; color: var(--gold); letter-spacing: .07em; }
+  .compass-row { display: flex; align-items: center; gap: 9px; margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(255, 255, 255, .1); }
+  #compassDial {
+    width: 24px; height: 24px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .22);
+    display: flex; align-items: center; justify-content: center; background: rgba(255, 255, 255, .04);
   }
-  .brand-sub{
-    margin-top:5px;font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);
+  #compassNeedle {
+    width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent;
+    border-bottom: 10px solid var(--teal); transform-origin: 50% 65%;
+    filter: drop-shadow(0 0 4px rgba(121, 224, 200, .7));
   }
-  .shard-row{display:flex;align-items:center;gap:9px;margin-top:10px}
-  .shard-pips{display:flex;gap:5px}
-  .pip{
-    width:13px;height:13px;border-radius:3px;border:1px solid rgba(255,255,255,.24);
-    background:rgba(255,255,255,.05);transition:background .25s,box-shadow .25s,transform .25s;
-  }
-  .pip.on{
-    background:linear-gradient(160deg,#ffe9a3,var(--gold) 55%,var(--gold-deep));
-    border-color:#fff1bf;box-shadow:0 0 12px rgba(255,210,74,.85);transform:translateY(-1px) rotate(-8deg);
-  }
-  #shardCount{font-size:13px;color:var(--gold);letter-spacing:.06em}
+  #compassText { font-size: 9.5px; letter-spacing: .13em; text-transform: uppercase; color: var(--muted); }
+  #compassText b { color: #d8fbf1; font-weight: 600; }
 
-  #statusColumn{display:flex;flex-direction:column;gap:10px;align-items:flex-end}
-  .status{padding:9px 13px;display:flex;align-items:center;gap:10px;font-size:10.5px;letter-spacing:.14em;text-transform:uppercase}
-  .status .dot{width:8px;height:8px;border-radius:50%;background:#7ce0a4;box-shadow:0 0 10px #7ce0a4}
-  #gravityStatus.inverted .dot{background:#ff9d5c;box-shadow:0 0 10px #ff9d5c}
-  #gravityStatus.inverted{color:#ffd9c2;border-color:rgba(255,157,92,.4)}
-  #gravityStatus b{color:#fff;font-weight:700;letter-spacing:.1em}
-  #collapsePanel{padding:9px 13px;min-width:206px}
-  .collapse-head{display:flex;justify-content:space-between;font-size:9.5px;letter-spacing:.15em;color:var(--muted);text-transform:uppercase}
-  #collapseTime{color:#ffd9a0}
-  .bar{margin-top:7px;height:5px;border-radius:3px;background:rgba(255,255,255,.12);overflow:hidden}
-  #collapseBar{height:100%;width:100%;background:linear-gradient(90deg,#ffd24a,#ff8a3c);transition:width .2s linear}
+  #statusColumn { display: flex; flex-direction: column; gap: 9px; align-items: flex-end; }
+  .status { padding: 9px 13px; display: flex; align-items: center; gap: 10px; font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; }
+  .status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 10px var(--teal); }
+  #gravityStatus.inverted .dot { background: var(--coral); box-shadow: 0 0 10px var(--coral); }
+  #gravityStatus.inverted { color: #ffd9c8; border-color: rgba(255, 138, 92, .45); }
+  #gravityStatus b { color: #fff; font-weight: 700; letter-spacing: .1em; }
+  #collapsePanel { padding: 9px 13px; min-width: 212px; }
+  .collapse-head { display: flex; justify-content: space-between; font-size: 9.5px; letter-spacing: .14em; color: var(--muted); text-transform: uppercase; }
+  #collapseTime { color: #ffd9a0; }
+  .bar { margin-top: 7px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .12); overflow: hidden; }
+  #collapseBar { height: 100%; width: 100%; background: linear-gradient(90deg, var(--teal), var(--gold) 55%, var(--coral)); }
+  #soundChip {
+    pointer-events: auto; cursor: pointer; padding: 7px 12px; border-radius: 999px;
+    display: flex; align-items: center; gap: 8px;
+    font-size: 9px; letter-spacing: .15em; text-transform: uppercase; color: var(--muted);
+    background: var(--panel); border: 1px solid var(--line);
+  }
+  #soundChip .bars { display: flex; align-items: flex-end; gap: 2px; height: 10px; }
+  #soundChip .bars i { display: block; width: 2px; background: var(--teal); border-radius: 1px; }
+  #soundChip .bars i:nth-child(1) { height: 4px; }
+  #soundChip .bars i:nth-child(2) { height: 9px; }
+  #soundChip .bars i:nth-child(3) { height: 6px; }
+  #soundChip.muted .bars i { background: #576d7c; height: 2px; }
+  #soundChip b { color: #e8f6ff; font-weight: 600; }
+  #soundChip:hover { border-color: rgba(121, 224, 200, .55); color: #d9fff6; }
+  #soundChip:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 
   /* hotbar */
-  #hotbarWrap{position:absolute;left:50%;bottom:24px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:9px}
-  #toast{
-    opacity:0;transform:translateY(6px);transition:opacity .3s,transform .3s;
-    padding:8px 15px;border-radius:999px;background:rgba(8,20,33,.8);
-    border:1px solid var(--line);font-size:11px;letter-spacing:.1em;color:#dbeaf8;
-    text-align:center;max-width:70vw;
+  #hotbarWrap { position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 9px; }
+  #toast {
+    opacity: 0; transform: translateY(6px); transition: opacity .3s, transform .3s;
+    padding: 8px 16px; border-radius: 999px; background: rgba(7, 20, 30, .84);
+    border: 1px solid var(--line); font-size: 11px; letter-spacing: .08em; color: #dceef8;
+    text-align: center; max-width: 70vw;
   }
-  #toast.show{opacity:1;transform:translateY(0)}
-  #toast.gold{border-color:rgba(255,210,74,.55);color:#ffe9a3;box-shadow:0 0 24px rgba(255,210,74,.2)}
-  #hotbar{display:flex;gap:7px;padding:8px;border-radius:14px}
-  .slot{
-    position:relative;width:56px;height:56px;border-radius:9px;border:1px solid rgba(255,255,255,.14);
-    background:rgba(255,255,255,.045);display:flex;flex-direction:column;align-items:center;justify-content:center;
-    gap:5px;transition:border-color .18s,background .18s,transform .18s;
+  #toast.show { opacity: 1; transform: translateY(0); }
+  #toast.gold { border-color: rgba(255, 208, 90, .58); color: #ffeab5; box-shadow: 0 0 26px rgba(255, 208, 90, .22); }
+  #hotbar { display: flex; gap: 7px; padding: 8px; border-radius: 14px; }
+  .slot {
+    position: relative; width: 58px; height: 58px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, .14);
+    background: rgba(255, 255, 255, .045); display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 5px; transition: border-color .18s, background .18s, transform .18s;
   }
-  .slot .swatch{width:22px;height:22px;border-radius:4px;box-shadow:inset 0 -5px 0 rgba(0,0,0,.22),0 3px 6px rgba(0,0,0,.35)}
-  .slot .nm{font-size:8.5px;letter-spacing:.1em;text-transform:uppercase;color:#c3d7e8}
-  .slot .num{position:absolute;top:4px;left:6px;font-size:8.5px;color:#8da7be}
-  .slot.active{border-color:var(--gold);background:rgba(255,210,74,.13);transform:translateY(-3px);box-shadow:0 0 18px rgba(255,210,74,.28)}
-  .slot.active .nm{color:#fff}
-  .slot.active .num{color:var(--gold)}
+  .slot .swatch { width: 23px; height: 23px; border-radius: 4px; box-shadow: inset 0 -5px 0 rgba(0, 0, 0, .2), 0 3px 7px rgba(0, 0, 0, .35); }
+  .slot .nm { font-size: 8.5px; letter-spacing: .1em; text-transform: uppercase; color: #c4d9e6; }
+  .slot .num { position: absolute; top: 4px; left: 6px; font-size: 8.5px; color: #8ba6b8; }
+  .slot.active { border-color: var(--gold); background: rgba(255, 208, 90, .13); transform: translateY(-3px); box-shadow: 0 0 18px rgba(255, 208, 90, .3); }
+  .slot.active .nm { color: #fff; }
+  .slot.active .num { color: var(--gold); }
 
-  #crosshair{
-    position:absolute;left:50%;top:50%;width:22px;height:22px;transform:translate(-50%,-50%);
-    opacity:.9;
-  }
-  #crosshair:before,#crosshair:after{
-    content:"";position:absolute;background:#fff;box-shadow:0 0 4px rgba(0,0,0,.8);border-radius:1px;
-  }
-  #crosshair:before{left:50%;top:0;width:1.5px;height:100%;transform:translateX(-50%)}
-  #crosshair:after{top:50%;left:0;height:1.5px;width:100%;transform:translateY(-50%)}
-  #crosshair span{
-    position:absolute;left:50%;top:50%;width:5px;height:5px;border-radius:50%;
-    transform:translate(-50%,-50%);background:transparent;border:1px solid rgba(255,255,255,.85);
-  }
-  #hint{
-    position:absolute;left:50%;bottom:116px;transform:translateX(-50%);
-    font-size:10px;letter-spacing:.12em;color:rgba(228,240,252,.62);text-transform:uppercase;
-    white-space:nowrap;
-  }
-  #hint kbd{
-    font:inherit;color:#fff;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);
-    border-radius:4px;padding:1px 5px;margin:0 2px;
-  }
-  /* flash used by gravity flip */
-  #flash{position:fixed;inset:0;pointer-events:none;z-index:6;background:radial-gradient(circle at 50% 50%,rgba(255,240,200,.85),rgba(255,190,90,.15) 55%,transparent 75%);opacity:0;transition:opacity .35s ease-out}
-  #vignette{position:fixed;inset:0;pointer-events:none;z-index:3;background:radial-gradient(ellipse at 50% 46%,transparent 52%,rgba(3,10,18,.26) 100%)}
+  #crosshair { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; transform: translate(-50%, -50%); opacity: .9; }
+  #crosshair:before, #crosshair:after { content: ""; position: absolute; background: #fff; box-shadow: 0 0 4px rgba(0, 0, 0, .85); border-radius: 1px; }
+  #crosshair:before { left: 50%; top: 0; width: 1.5px; height: 100%; transform: translateX(-50%); }
+  #crosshair:after { top: 50%; left: 0; height: 1.5px; width: 100%; transform: translateY(-50%); }
+  #crosshair span { position: absolute; left: 50%; top: 50%; width: 5px; height: 5px; border-radius: 50%; transform: translate(-50%, -50%); background: transparent; border: 1px solid rgba(255, 255, 255, .85); }
+  #hint { position: absolute; left: 50%; bottom: 118px; transform: translateX(-50%); font-size: 10px; letter-spacing: .11em; color: rgba(230, 243, 250, .64); text-transform: uppercase; white-space: nowrap; }
+  #hint kbd { font: inherit; color: #fff; background: rgba(255, 255, 255, .1); border: 1px solid rgba(255, 255, 255, .2); border-radius: 4px; padding: 1px 5px; margin: 0 2px; }
+  #flash { position: fixed; inset: 0; pointer-events: none; z-index: 6; background: radial-gradient(circle at 50% 50%, rgba(255, 240, 200, .82), rgba(255, 190, 90, .16) 55%, transparent 75%); opacity: 0; transition: opacity .35s ease-out; }
+  #vignette { position: fixed; inset: 0; pointer-events: none; z-index: 3; background: radial-gradient(ellipse at 50% 46%, transparent 52%, rgba(3, 12, 20, .3) 100%); }
+  #fps { position: absolute; left: 20px; bottom: 20px; font-size: 9.5px; letter-spacing: .12em; color: rgba(186, 209, 224, .5); }
 
-  #fps{position:absolute;left:20px;bottom:20px;font-size:9.5px;letter-spacing:.12em;color:rgba(190,212,232,.5)}
+  /* ------------------------------------------------------------ overlays */
+  .overlay {
+    position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 16%, rgba(46, 122, 156, .34), rgba(3, 10, 17, .82) 68%), rgba(3, 10, 17, .66);
+    backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); padding: 28px;
+  }
+  .overlay.hidden { display: none; }
+  .overlay-card {
+    width: min(760px, 93vw); padding: 36px 40px 30px; border-radius: 20px; text-align: left;
+    background: linear-gradient(165deg, rgba(15, 40, 56, .97), rgba(6, 16, 25, .98));
+    border: 1px solid rgba(255, 255, 255, .16);
+    box-shadow: 0 44px 100px rgba(0, 0, 0, .6), inset 0 1px 0 rgba(255, 255, 255, .08);
+  }
+  .eyebrow { font-size: 10px; letter-spacing: .3em; text-transform: uppercase; color: #8fb8cc; }
+  .eyebrow.gold { color: var(--gold); }
+  .eyebrow.coral { color: var(--coral); }
+  .overlay h1 {
+    margin: 13px 0 15px; font-size: clamp(40px, 7vw, 72px); line-height: .88; letter-spacing: .01em;
+    font-weight: 800; color: #fff; text-shadow: 0 12px 44px rgba(0, 0, 0, .55);
+  }
+  .overlay h1 span { color: var(--gold); text-shadow: 0 0 34px rgba(255, 208, 90, .45); }
+  .overlay .lede { margin: 0 0 20px; max-width: 60ch; font-size: 13px; line-height: 1.72; color: #b9d0df; }
+  .overlay .lede b { color: #fff; font-weight: 600; }
+  .loop { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; margin: 0 0 20px; }
+  .loop > div { padding: 11px 12px; border-radius: 10px; background: rgba(255, 255, 255, .04); border: 1px solid rgba(255, 255, 255, .09); }
+  .loop .step { font-size: 8.5px; letter-spacing: .18em; text-transform: uppercase; color: var(--coral); }
+  .loop .what { display: block; margin-top: 6px; font-size: 11px; line-height: 1.45; color: #d3e5ef; }
+  .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 9px 16px; margin: 0 0 18px; }
+  .controls > div { display: flex; align-items: center; gap: 4px; font-size: 10.5px; color: #c8dce8; }
+  .controls > div span { margin-left: 5px; letter-spacing: .06em; text-transform: uppercase; font-size: 9.5px; color: #8fabbd; }
+  .controls .hl span { color: var(--gold); }
+  kbd {
+    font: inherit; font-size: 10px; color: #fff; background: rgba(255, 255, 255, .09);
+    border: 1px solid rgba(255, 255, 255, .2); border-bottom-color: rgba(0, 0, 0, .42);
+    border-radius: 4px; padding: 2px 6px; min-width: 17px; text-align: center;
+  }
+  .overlay-note {
+    font-size: 11.5px; line-height: 1.65; color: #cbdde9; padding: 12px 14px; margin-bottom: 22px;
+    border-left: 2px solid var(--gold); background: rgba(255, 208, 90, .07); border-radius: 0 8px 8px 0;
+  }
+  .cta {
+    appearance: none; cursor: pointer; border: 0; border-radius: 10px; padding: 14px 27px;
+    font: inherit; font-size: 12.5px; font-weight: 700; letter-spacing: .2em; color: #07141d;
+    background: linear-gradient(180deg, #fff0c2, var(--gold) 55%, var(--gold-deep));
+    box-shadow: 0 12px 30px rgba(255, 190, 60, .3), inset 0 1px 0 rgba(255, 255, 255, .7);
+    transition: transform .15s, box-shadow .15s;
+  }
+  .cta:hover { transform: translateY(-2px); box-shadow: 0 17px 36px rgba(255, 190, 60, .4), inset 0 1px 0 rgba(255, 255, 255, .8); }
+  .cta:active { transform: translateY(0); }
+  .cta.coral { background: linear-gradient(180deg, #ffd7c5, var(--coral) 55%, #d8613a); }
+  .fineprint { margin-top: 16px; font-size: 9.5px; letter-spacing: .1em; color: #7290a2; text-transform: uppercase; }
+
+  #overlay { justify-content: flex-start; padding-left: 4vw; }
+  #overlay .overlay-card { width: min(700px, 90vw); }
+  #winOverlay { justify-content: flex-end; padding-right: 4vw; background: radial-gradient(circle at 24% 42%, rgba(96, 66, 8, .3), rgba(3, 9, 15, .78) 70%); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
+  #winOverlay .win-card { max-width: 600px; margin: 0; text-align: center; }
+  .win-title { font-size: clamp(30px, 5.4vw, 54px) !important; }
+  .win-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 10px 0 26px; }
+  .win-stats > div { background: rgba(255, 255, 255, .045); border: 1px solid rgba(255, 255, 255, .1); border-radius: 10px; padding: 10px 8px; }
+  .win-stats .k { display: block; font-size: 8.5px; letter-spacing: .16em; text-transform: uppercase; color: #8fabbd; }
+  .win-stats .v { display: block; margin-top: 6px; font-size: 16px; color: #fff; }
+  #loseOverlay { background: radial-gradient(circle at 50% 40%, rgba(30, 76, 104, .5), rgba(2, 7, 12, .94) 70%); }
+  #loseOverlay .overlay-card { max-width: 640px; text-align: center; }
+  .err-title { font-size: 32px !important; }
 </style>
 </head>
 <body>
@@ -143,23 +209,28 @@
         <div class="shard-pips" id="shardPips"></div>
         <span id="shardCount">0 / 8</span>
       </div>
+      <div class="compass-row">
+        <div id="compassDial"><div id="compassNeedle"></div></div>
+        <div id="compassText">nearest shard <b id="compassDist">—</b></div>
+      </div>
     </div>
 
     <div id="statusColumn">
       <div id="gravityStatus" class="panel status"><span class="dot"></span>gravity <b id="gravityLabel">DOWN</b></div>
       <div id="collapsePanel" class="panel">
-        <div class="collapse-head"><span>island collapse</span><span id="collapseTime">30s</span></div>
+        <div class="collapse-head"><span>rim collapse</span><span id="collapseTime">30s</span></div>
         <div class="bar"><div id="collapseBar"></div></div>
       </div>
+      <div id="soundChip" role="button" tabindex="0" title="Toggle sound (M)"><span class="bars"><i></i><i></i><i></i></span><span>sound <b id="soundLabel">ON</b></span></div>
     </div>
   </div>
 
   <div id="crosshair"><span></span></div>
-  <div id="hint"><kbd>WASD</kbd> move · <kbd>Space</kbd> jump · <kbd>LMB</kbd> mine · <kbd>RMB</kbd> place · <kbd>F</kbd> flip gravity · <kbd>1-4</kbd> block · the shards are <em>under</em> the isle</div>
+  <div id="hint"><kbd>WASD</kbd> move · <kbd>Space</kbd> jump · <kbd>LMB</kbd> mine · <kbd>RMB</kbd> place · <kbd>F</kbd> flip gravity · <kbd>1-4</kbd> block · shards are <em>under</em> the isle</div>
 
   <div id="hotbarWrap">
     <div id="toast"></div>
-    <div id="hotbar"></div>
+    <div id="hotbar" class="panel"></div>
   </div>
 
   <div id="fps"></div>
@@ -172,9 +243,15 @@
     <div class="eyebrow">a floating voxel sandbox</div>
     <h1>SKYFLIP<br /><span>ISLE</span></h1>
     <p class="lede">
-      Eight Sky Shards are buried in the caves under this drifting island.
-      The edges crumble every thirty seconds. Dig them out — then take the gold bridge.
+      Eight <b>Sky Shards</b> are sealed in the caves under this drifting isle.
+      The rim crumbles every thirty seconds and the sea is always waiting below.
+      Dig them out, then take the gold bridge.
     </p>
+    <div class="loop">
+      <div><span class="step">01 · explore</span><span class="what">Mine the surface, follow the compass to the caves.</span></div>
+      <div><span class="step">02 · flip</span><span class="what">Press F in mid-air; fall up and walk the underside.</span></div>
+      <div><span class="step">03 · escape</span><span class="what">Claim all 8 shards before the isle runs out.</span></div>
+    </div>
     <div class="controls">
       <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>move</span></div>
       <div><kbd>Mouse</kbd><span>look</span></div>
@@ -183,14 +260,15 @@
       <div><kbd>RMB</kbd><span>place block</span></div>
       <div><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><span>choose block</span></div>
       <div class="hl"><kbd>F</kbd><span>flip gravity</span></div>
+      <div><kbd>M</kbd><span>mute sound</span></div>
     </div>
     <div class="overlay-note">
-      <strong>F</strong> flips gravity and turns the sky into a floor.<br />
-      The shards are in caves under the isle: step off the rim, press <kbd>F</kbd> while you fall,
-      and you will drop upward into the underside — then walk the ceiling to the shards.
+      <strong>F</strong> bends the one rule of this world: gravity. Step off the rim,
+      press <kbd>F</kbd> while you fall, and the sky becomes your floor. The shard caves
+      open from the underside — and a wrong step down ends the run in the sea.
     </div>
     <button id="startBtn" class="cta">CLICK TO PLAY</button>
-    <div class="fineprint">pointer lock · best with a mouse · press <kbd>Esc</kbd> to release the cursor</div>
+    <div class="fineprint">pointer lock · best with a mouse · <kbd>Esc</kbd> releases the cursor</div>
   </div>
 </div>
 
@@ -209,6 +287,22 @@
   </div>
 </div>
 
+<div id="loseOverlay" class="overlay hidden">
+  <div class="overlay-card">
+    <div class="eyebrow coral">the sea took you</div>
+    <h1 class="win-title">LOST<br /><span>TO THE DEEP</span></h1>
+    <p class="lede" id="loseLine">You slipped past the isle and the clouds closed over you.</p>
+    <div class="win-stats">
+      <div><span class="k">shards</span><span class="v" id="loseShards">0 / 8</span></div>
+      <div><span class="k">time</span><span class="v" id="loseTime">0:00</span></div>
+      <div><span class="k">blocks mined</span><span class="v" id="loseMined">0</span></div>
+      <div><span class="k">fall</span><span class="v" id="loseDepth">—</span></div>
+    </div>
+    <button id="retryBtn" class="cta coral">TRY THE FLIP AGAIN</button>
+    <div class="fineprint">tip · press F while falling to fall upward instead</div>
+  </div>
+</div>
+
 <div id="errorBox" class="overlay hidden">
   <div class="overlay-card">
     <h1 class="err-title">WEBGL UNAVAILABLE</h1>
@@ -216,66 +310,8 @@
   </div>
 </div>
 
-<style>
-  .overlay{
-    position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
-    background:radial-gradient(circle at 50% 18%,rgba(46,120,170,.35),rgba(4,10,18,.9) 62%),rgba(4,10,18,.82);
-    backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);padding:28px;
-  }
-  .overlay.hidden{display:none}
-  .overlay-card{
-    width:min(720px,92vw);padding:34px 38px 30px;border-radius:20px;text-align:left;
-    background:linear-gradient(165deg,rgba(16,38,58,.96),rgba(7,17,28,.97));
-    border:1px solid rgba(255,255,255,.16);
-    box-shadow:0 40px 90px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.08);
-  }
-  .eyebrow{font-size:10px;letter-spacing:.28em;text-transform:uppercase;color:#8fb3cd}
-  .eyebrow.gold{color:var(--gold)}
-  .overlay h1{
-    margin:12px 0 14px;font-size:clamp(38px,7vw,68px);line-height:.9;letter-spacing:.02em;
-    font-weight:800;color:#fff;text-shadow:0 10px 40px rgba(0,0,0,.55);
-  }
-  .overlay h1 span{color:var(--gold);text-shadow:0 0 32px rgba(255,210,74,.42)}
-  .overlay .lede{margin:0 0 20px;max-width:58ch;font-size:13px;line-height:1.7;color:#b9cee0}
-  .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:9px 16px;margin:0 0 18px}
-  .controls>div{display:flex;align-items:center;gap:4px;font-size:10.5px;color:#c6d9e8}
-  .controls>div span{margin-left:5px;letter-spacing:.06em;text-transform:uppercase;font-size:9.5px;color:#8fa9bf}
-  .controls .hl span{color:var(--gold)}
-  kbd{
-    font:inherit;font-size:10px;color:#fff;background:rgba(255,255,255,.09);
-    border:1px solid rgba(255,255,255,.2);border-bottom-color:rgba(0,0,0,.4);
-    border-radius:4px;padding:2px 6px;min-width:17px;text-align:center;
-  }
-  .overlay-note{
-    font-size:11.5px;line-height:1.65;color:#c9dbea;padding:12px 14px;margin-bottom:22px;
-    border-left:2px solid var(--gold);background:rgba(255,210,74,.07);border-radius:0 8px 8px 0;
-  }
-  .cta{
-    appearance:none;cursor:pointer;border:0;border-radius:10px;padding:14px 26px;
-    font:inherit;font-size:12.5px;font-weight:700;letter-spacing:.2em;color:#08131f;
-    background:linear-gradient(180deg,#ffe9a3,var(--gold) 55%,var(--gold-deep));
-    box-shadow:0 12px 28px rgba(255,190,60,.28),inset 0 1px 0 rgba(255,255,255,.7);
-    transition:transform .15s,box-shadow .15s;
-  }
-  .cta:hover{transform:translateY(-2px);box-shadow:0 16px 34px rgba(255,190,60,.38),inset 0 1px 0 rgba(255,255,255,.8)}
-  .cta:active{transform:translateY(0)}
-  .fineprint{margin-top:16px;font-size:9.5px;letter-spacing:.1em;color:#71889d;text-transform:uppercase}
-  #winOverlay{
-    justify-content:flex-end;padding-right:4vw;
-    background:radial-gradient(circle at 26% 42%,rgba(94,64,8,.28),rgba(3,9,16,.76) 70%);
-    backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px);
-  }
-  #winOverlay .win-card{max-width:600px;margin:0}
-  .win-card{text-align:center;max-width:660px;margin:auto}
-  .win-title{font-size:clamp(30px,5.6vw,54px) !important}
-  .win-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:8px 0 26px}
-  .win-stats>div{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:10px 8px}
-  .win-stats .k{display:block;font-size:8.5px;letter-spacing:.16em;text-transform:uppercase;color:#8fa9bf}
-  .win-stats .v{display:block;margin-top:6px;font-size:16px;color:#fff}
-  .err-title{font-size:32px !important}
-</style>
-
 <script src="vendor/three.min.js"></script>
+<script src="audio.js"></script>
 <script src="main.js"></script>
 </body>
 </html>
